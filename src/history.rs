@@ -328,6 +328,8 @@ fn parse_exported_conversation(v: &Value, batch_id: &str) -> Option<(Conversatio
         id: conv_id,
         source: ConversationSource::Imported,
         title,
+        title_manual: true,
+        auto_named: false,
         model: default_model,
         provider: Some("chatgpt-export".to_string()),
         archived: false,

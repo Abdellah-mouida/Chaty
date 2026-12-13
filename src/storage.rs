@@ -9,6 +9,7 @@ use crate::errors::{ChatyError, Result};
 use crate::security::ensure_secure_dir;
 
 const MIGRATION_001: &str = include_str!("../migrations/001_init.sql");
+const MIGRATION_002: &str = include_str!("../migrations/002_v030.sql");
 
 pub struct Storage {
     conn: Connection,
@@ -89,6 +90,32 @@ impl Storage {
                 .map_err(|e| ChatyError::Storage(e.to_string()))?;
         }
 
+        if current_version < 2 {
+            let tx = self
+                .conn
+                .transaction()
+                .map_err(|e| ChatyError::Storage(e.to_string()))?;
+            // Guard against columns already existing in partially migrated DBs.
+            let has_col: bool = tx
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM pragma_table_info('conversations') WHERE name='title_manual'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            if !has_col {
+                tx.execute_batch(MIGRATION_002)
+                    .map_err(|e| ChatyError::Storage(format!("Migration 002 failed: {e}")))?;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                params![Utc::now().timestamp()],
+            )
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        }
+
         Ok(())
     }
 
@@ -126,11 +153,17 @@ impl Storage {
             .map_err(|e| ChatyError::Storage(e.to_string()))?;
         tx.execute(
             "INSERT INTO conversations (
-                id, source, title, model, provider, archived, bookmarked,
+                id, source, title, title_manual, auto_named, model, provider, archived, bookmarked,
                 continued_from_id, import_batch_id, created_at, updated_at, metadata_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
+                title = CASE
+                    WHEN conversations.title_manual = 1 OR conversations.auto_named = 1
+                        THEN conversations.title
+                    ELSE excluded.title
+                END,
+                title_manual = MAX(conversations.title_manual, excluded.title_manual),
+                auto_named = MAX(conversations.auto_named, excluded.auto_named),
                 model = COALESCE(excluded.model, conversations.model),
                 provider = COALESCE(excluded.provider, conversations.provider),
                 archived = excluded.archived,
@@ -140,6 +173,8 @@ impl Storage {
                 conv.id,
                 conv.source.as_str(),
                 conv.title,
+                conv.title_manual as i64,
+                conv.auto_named as i64,
                 conv.model,
                 conv.provider,
                 conv.archived as i64,
@@ -215,7 +250,7 @@ impl Storage {
         offset: usize,
     ) -> Result<Vec<Conversation>> {
         let mut sql = String::from(
-            "SELECT id, source, title, model, provider, archived, bookmarked,
+            "SELECT id, source, title, title_manual, auto_named, model, provider, archived, bookmarked,
                     continued_from_id, import_batch_id, created_at, updated_at, metadata_json
              FROM conversations WHERE 1=1",
         );
@@ -249,15 +284,17 @@ impl Storage {
                 id: row.get(0)?,
                 source: ConversationSource::parse(&src_s),
                 title: row.get(2)?,
-                model: row.get(3)?,
-                provider: row.get(4)?,
-                archived: row.get::<_, i64>(5)? != 0,
-                bookmarked: row.get::<_, i64>(6)? != 0,
-                continued_from_id: row.get(7)?,
-                import_batch_id: row.get(8)?,
-                created_at: row.get(9)?,
-                updated_at: row.get(10)?,
-                metadata_json: row.get(11)?,
+                title_manual: row.get::<_, i64>(3)? != 0,
+                auto_named: row.get::<_, i64>(4)? != 0,
+                model: row.get(5)?,
+                provider: row.get(6)?,
+                archived: row.get::<_, i64>(7)? != 0,
+                bookmarked: row.get::<_, i64>(8)? != 0,
+                continued_from_id: row.get(9)?,
+                import_batch_id: row.get(10)?,
+                created_at: row.get(11)?,
+                updated_at: row.get(12)?,
+                metadata_json: row.get(13)?,
             })
         };
 
@@ -278,7 +315,7 @@ impl Storage {
     pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>> {
         self.conn
             .query_row(
-                "SELECT id, source, title, model, provider, archived, bookmarked,
+                "SELECT id, source, title, title_manual, auto_named, model, provider, archived, bookmarked,
                         continued_from_id, import_batch_id, created_at, updated_at, metadata_json
                  FROM conversations WHERE id = ?1",
                 params![id],
@@ -288,15 +325,17 @@ impl Storage {
                         id: row.get(0)?,
                         source: ConversationSource::parse(&src_s),
                         title: row.get(2)?,
-                        model: row.get(3)?,
-                        provider: row.get(4)?,
-                        archived: row.get::<_, i64>(5)? != 0,
-                        bookmarked: row.get::<_, i64>(6)? != 0,
-                        continued_from_id: row.get(7)?,
-                        import_batch_id: row.get(8)?,
-                        created_at: row.get(9)?,
-                        updated_at: row.get(10)?,
-                        metadata_json: row.get(11)?,
+                        title_manual: row.get::<_, i64>(3)? != 0,
+                        auto_named: row.get::<_, i64>(4)? != 0,
+                        model: row.get(5)?,
+                        provider: row.get(6)?,
+                        archived: row.get::<_, i64>(7)? != 0,
+                        bookmarked: row.get::<_, i64>(8)? != 0,
+                        continued_from_id: row.get(9)?,
+                        import_batch_id: row.get(10)?,
+                        created_at: row.get(11)?,
+                        updated_at: row.get(12)?,
+                        metadata_json: row.get(13)?,
                     })
                 },
             )
@@ -369,13 +408,32 @@ impl Storage {
     }
 
     pub fn rename_conversation(&mut self, conversation_id: &str, new_title: &str) -> Result<()> {
+        self.rename_conversation_with_flags(conversation_id, new_title, true, false)
+    }
+
+    pub fn rename_conversation_with_flags(
+        &mut self,
+        conversation_id: &str,
+        new_title: &str,
+        title_manual: bool,
+        auto_named: bool,
+    ) -> Result<()> {
         let tx = self
             .conn
             .transaction()
             .map_err(|e| ChatyError::Storage(e.to_string()))?;
         tx.execute(
-            "UPDATE conversations SET title = ?2 WHERE id = ?1",
-            params![conversation_id, new_title],
+            "UPDATE conversations
+             SET title = ?2,
+                 title_manual = CASE WHEN ?3 = 1 THEN 1 ELSE title_manual END,
+                 auto_named = CASE WHEN ?4 = 1 THEN 1 ELSE auto_named END
+             WHERE id = ?1",
+            params![
+                conversation_id,
+                new_title,
+                title_manual as i64,
+                auto_named as i64
+            ],
         )
         .map_err(|e| ChatyError::Storage(e.to_string()))?;
         tx.execute(
@@ -489,13 +547,15 @@ impl Storage {
         for (conv, msgs) in items {
             tx.execute(
                 "INSERT OR REPLACE INTO conversations (
-                    id, source, title, model, provider, archived, bookmarked,
+                    id, source, title, title_manual, auto_named, model, provider, archived, bookmarked,
                     continued_from_id, import_batch_id, created_at, updated_at, metadata_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     conv.id,
                     conv.source.as_str(),
                     conv.title,
+                    conv.title_manual as i64,
+                    conv.auto_named as i64,
                     conv.model,
                     conv.provider,
                     conv.archived as i64,

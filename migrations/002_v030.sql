@@ -1,0 +1,2 @@
+ALTER TABLE conversations ADD COLUMN title_manual INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conversations ADD COLUMN auto_named INTEGER NOT NULL DEFAULT 0;

@@ -13,7 +13,8 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::domain::{
     ApprovalChoice, ApprovalKind, AuthStatus, Conversation, ConversationSource, Message,
-    MessageRole, ModelInfo, PendingApproval, RateLimitInfo, RateLimitWindowInfo, UsageLimitNotice,
+    MessageRole, ModelInfo, PendingApproval, RateLimitCategory, RateLimitInfo, RateLimitWindowInfo,
+    UsageLimitNotice,
 };
 use crate::errors::{ChatyError, Result};
 use crate::security::redact_secrets;
@@ -133,6 +134,21 @@ pub enum CodexEvent {
     ThreadNameUpdated {
         thread_id: String,
         title: Option<String>,
+    },
+    ThreadTokenUsageUpdated {
+        thread_id: String,
+        turn_id: String,
+        last_total_tokens: i64,
+        last_input_tokens: i64,
+        last_output_tokens: i64,
+        last_cached_input_tokens: i64,
+        last_reasoning_tokens: i64,
+        total_tokens: i64,
+        model_context_window: Option<i64>,
+    },
+    ContextCompacted {
+        thread_id: String,
+        turn_id: String,
     },
     ApprovalRequest(PendingApproval),
     Warning(String),
@@ -527,11 +543,7 @@ impl CodexClient {
 
     pub async fn rate_limits_read(&self) -> Result<Option<RateLimitInfo>> {
         let res = self.request("account/rateLimits/read", None).await?;
-        let rl = res.get("rateLimits").map(parse_rate_limit_snapshot);
-        Ok(rl.map(|mut info| {
-            info.ordinary_usage_allowed = res.get("ordinaryUsageAllowed").and_then(|v| v.as_bool());
-            info
-        }))
+        Ok(parse_rate_limit_response(&res))
     }
 
     pub async fn model_list(&self) -> Result<Vec<ModelInfo>> {
@@ -608,6 +620,11 @@ impl CodexClient {
                                 .collect()
                         })
                         .unwrap_or_else(|| vec!["text".to_string()]);
+                    let context_window = item
+                        .get("contextWindow")
+                        .or_else(|| item.get("maxContextTokens"))
+                        .or_else(|| item.get("modelContextWindow"))
+                        .and_then(|v| v.as_i64());
 
                     models.push(ModelInfo {
                         id,
@@ -620,6 +637,7 @@ impl CodexClient {
                         default_reasoning_effort,
                         supported_reasoning_efforts,
                         input_modalities,
+                        context_window,
                     });
                 }
             }
@@ -769,6 +787,39 @@ impl CodexClient {
         self.request("thread/delete", Some(json!({ "threadId": thread_id })))
             .await?;
         Ok(())
+    }
+
+    pub async fn thread_compact_start(&self, thread_id: &str) -> Result<()> {
+        self.request(
+            "thread/compact/start",
+            Some(json!({ "threadId": thread_id })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn thread_start_ephemeral(
+        &self,
+        model: Option<&str>,
+        cwd: &str,
+    ) -> Result<Conversation> {
+        let mut params = serde_json::Map::new();
+        if let Some(m) = model {
+            params.insert("model".into(), Value::String(m.to_string()));
+        }
+        params.insert("cwd".into(), Value::String(cwd.to_string()));
+        params.insert("approvalPolicy".into(), Value::String("never".into()));
+        params.insert("sandbox".into(), Value::String("read-only".into()));
+        params.insert("serviceName".into(), Value::String("chaty-namer".into()));
+        params.insert("ephemeral".into(), Value::Bool(true));
+
+        let res = self
+            .request("thread/start", Some(Value::Object(params)))
+            .await?;
+        let thread = res
+            .get("thread")
+            .ok_or_else(|| ChatyError::Protocol("Missing thread in thread/start".into()))?;
+        parse_thread_summary(thread)
     }
 
     pub async fn thread_inject_message(
@@ -1050,7 +1101,44 @@ fn parse_rate_limit_window(v: &Value) -> RateLimitWindowInfo {
     }
 }
 
+pub fn parse_rate_limit_response(res: &Value) -> Option<RateLimitInfo> {
+    let mut info = res.get("rateLimits").map(parse_rate_limit_snapshot)?;
+    info.ordinary_usage_allowed = res.get("ordinaryUsageAllowed").and_then(|v| v.as_bool());
+    info.last_refreshed_at = Some(chrono::Utc::now().timestamp());
+    if let Some(map) = res.get("rateLimitsByLimitId").and_then(|v| v.as_object()) {
+        let mut categories = Vec::new();
+        for (id, val) in map {
+            let snap = parse_rate_limit_snapshot(val);
+            categories.push(RateLimitCategory {
+                id: id.clone(),
+                name: snap.limit_name.clone(),
+                model_slug: snap.normal_model_slug.clone(),
+                rate_limit_reached_type: snap.rate_limit_reached_type.clone(),
+                primary: snap.primary.clone(),
+                secondary: snap.secondary.clone(),
+            });
+        }
+        categories.sort_by(|a, b| a.id.cmp(&b.id));
+        info.categories = categories;
+    }
+    Some(info)
+}
+
 fn parse_rate_limit_snapshot(v: &Value) -> RateLimitInfo {
+    let credits = v.get("credits").filter(|c| !c.is_null());
+    let has_credits = credits
+        .and_then(|c| c.get("hasCredits"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    let unlimited_credits = credits
+        .and_then(|c| c.get("unlimited"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    let credits_balance = credits
+        .and_then(|c| c.get("balance"))
+        .and_then(|b| b.as_str())
+        .map(|s| s.to_string());
+
     RateLimitInfo {
         limit_id: v
             .get("limitId")
@@ -1064,10 +1152,18 @@ fn parse_rate_limit_snapshot(v: &Value) -> RateLimitInfo {
             .get("planType")
             .and_then(|x| x.as_str())
             .map(|s| s.to_string()),
+        normal_model_slug: v
+            .get("normalModelSlug")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string()),
         rate_limit_reached_type: v
             .get("rateLimitReachedType")
             .and_then(|x| x.as_str())
             .map(|s| s.to_string()),
+        spend_control_reached: v.get("spendControlReached").and_then(|x| x.as_bool()),
+        has_credits,
+        unlimited_credits,
+        credits_balance,
         primary: v
             .get("primary")
             .filter(|p| !p.is_null())
@@ -1077,6 +1173,8 @@ fn parse_rate_limit_snapshot(v: &Value) -> RateLimitInfo {
             .filter(|p| !p.is_null())
             .map(parse_rate_limit_window),
         ordinary_usage_allowed: None,
+        last_refreshed_at: Some(chrono::Utc::now().timestamp()),
+        categories: Vec::new(),
     }
 }
 
@@ -1124,6 +1222,8 @@ fn parse_thread_summary(t: &Value) -> Result<Conversation> {
         id,
         source: ConversationSource::Native,
         title,
+        title_manual: false,
+        auto_named: false,
         model,
         provider,
         archived: false,
@@ -1523,11 +1623,22 @@ fn parse_server_notification(val: &Value) -> Vec<CodexEvent> {
         }
         "item/completed" => {
             if let Some(item) = params.get("item").cloned() {
-                vec![CodexEvent::ItemCompleted {
-                    thread_id: str_field(params, "threadId"),
-                    turn_id: str_field(params, "turnId"),
+                let kind = item
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let thread_id = str_field(params, "threadId");
+                let turn_id = str_field(params, "turnId");
+                let mut out = vec![CodexEvent::ItemCompleted {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
                     item,
-                }]
+                }];
+                if kind == "contextCompaction" {
+                    out.push(CodexEvent::ContextCompacted { thread_id, turn_id });
+                }
+                out
             } else {
                 vec![]
             }
@@ -1612,6 +1723,44 @@ fn parse_server_notification(val: &Value) -> Vec<CodexEvent> {
                 .get("threadName")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
+        }],
+        "thread/tokenUsage/updated" => {
+            let tu = params.get("tokenUsage").unwrap_or(&Value::Null);
+            let last = tu.get("last").unwrap_or(&Value::Null);
+            let total = tu.get("total").unwrap_or(&Value::Null);
+            vec![CodexEvent::ThreadTokenUsageUpdated {
+                thread_id: str_field(params, "threadId"),
+                turn_id: str_field(params, "turnId"),
+                last_total_tokens: last
+                    .get("totalTokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+                last_input_tokens: last
+                    .get("inputTokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+                last_output_tokens: last
+                    .get("outputTokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+                last_cached_input_tokens: last
+                    .get("cachedInputTokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+                last_reasoning_tokens: last
+                    .get("reasoningOutputTokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+                total_tokens: total
+                    .get("totalTokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+                model_context_window: tu.get("modelContextWindow").and_then(|v| v.as_i64()),
+            }]
+        }
+        "thread/compacted" => vec![CodexEvent::ContextCompacted {
+            thread_id: str_field(params, "threadId"),
+            turn_id: str_field(params, "turnId"),
         }],
         "warning" | "configWarning" => {
             let msg = params
