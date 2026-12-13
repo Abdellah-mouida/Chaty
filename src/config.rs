@@ -195,13 +195,24 @@ pub struct AppearanceConfig {
     pub color_mode: ColorMode,
 }
 
+impl AppearanceConfig {
+    pub fn mouse_mode_label(&self) -> &'static str {
+        if self.mouse_enabled {
+            "Chaty Mouse Controls"
+        } else {
+            "Native Terminal Selection"
+        }
+    }
+}
+
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             show_sidebar: true,
             compact_spacing: false,
             animations: true,
-            mouse_enabled: true,
+            // Native terminal text selection is the default; users may opt into Chaty Mouse Controls.
+            mouse_enabled: false,
             amoled_accent: AmoledAccent::Blue,
             color_mode: ColorMode::Auto,
         }

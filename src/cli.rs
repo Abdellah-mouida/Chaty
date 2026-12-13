@@ -57,7 +57,7 @@ pub enum Command {
     },
     /// List available themes
     Themes,
-    /// Set active theme (e.g. amoled, kali-blue, dracula, nord, gruvbox, solarized-dark, light, high-contrast)
+    /// Set active theme (e.g. amoled, kali-blue, dracula, nord, gruvbox, solarized-dark, light)
     Theme { name: String },
     /// Inspect MCP servers configured in Codex and Chaty
     Mcp {

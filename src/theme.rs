@@ -20,10 +20,6 @@ pub const BUILTIN_THEMES: &[(&str, &str)] = &[
         include_str!("../themes/solarized-dark.toml"),
     ),
     ("light", include_str!("../themes/light.toml")),
-    (
-        "high-contrast",
-        include_str!("../themes/high-contrast.toml"),
-    ),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,6 +283,7 @@ impl ThemeManager {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) == Some("toml")
                     && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    && stem != "high-contrast"
                     && validate_safe_relative_path(stem).is_ok()
                     && let Ok(raw) = fs::read_to_string(&path)
                     && let Ok(parsed) = toml::from_str::<ThemeFile>(&raw)
@@ -335,14 +332,23 @@ impl ThemeManager {
             .collect()
     }
 
+    pub fn is_default_theme(id: &str) -> bool {
+        matches!(id, "amoled" | "default" | "chaty-default")
+    }
+
     pub fn resolve(&self, id: &str, mode: ColorMode) -> Theme {
         self.resolve_with_accent(id, AmoledAccent::Blue, mode)
     }
 
     pub fn resolve_with_accent(&self, id: &str, accent: AmoledAccent, mode: ColorMode) -> Theme {
         let depth = detect_color_depth(mode);
-        let chosen_id = if self.themes.contains_key(id) {
+        let normalized = if Self::is_default_theme(id) {
+            "amoled"
+        } else {
             id
+        };
+        let chosen_id = if self.themes.contains_key(normalized) {
+            normalized
         } else {
             "amoled"
         };
@@ -354,7 +360,7 @@ impl ThemeManager {
 
         if chosen_id == "amoled" {
             let (acc, hover, muted) = accent.tokens();
-            tf.name = format!("Chaty AMOLED ({})", accent.label());
+            tf.name = format!("Chaty Default ({})", accent.label());
             tf.colors.primary = acc.to_string();
             tf.colors.primary_hover = hover.to_string();
             tf.colors.border_active = acc.to_string();
