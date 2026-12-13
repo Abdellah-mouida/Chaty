@@ -177,6 +177,25 @@ impl AuthFlowState {
         }
     }
 
+    pub fn to_auth_status(&self) -> AuthStatus {
+        match self {
+            Self::Authenticated {
+                email,
+                plan_type,
+                workspace_name,
+            } => AuthStatus::Authenticated {
+                email: email.clone(),
+                plan_type: plan_type.clone(),
+                workspace_name: workspace_name.clone(),
+            },
+            Self::ApiKeyBlocked => AuthStatus::ApiKeyBlocked,
+            Self::AuthenticationExpired(m) => AuthStatus::Expired(m.clone()),
+            Self::RuntimeUnavailable(m) => AuthStatus::RuntimeUnavailable(m.clone()),
+            Self::Unauthenticated | Self::AuthenticationError(_) => AuthStatus::Unauthenticated,
+            _ => AuthStatus::Unknown,
+        }
+    }
+
     pub fn is_authenticated(&self) -> bool {
         matches!(self, Self::Authenticated { .. })
     }
@@ -315,7 +334,7 @@ pub struct RateLimitCategory {
     pub secondary: Option<RateLimitWindowInfo>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RateLimitInfo {
     pub limit_id: Option<String>,
     pub limit_name: Option<String>,
@@ -495,6 +514,183 @@ pub struct PendingApproval {
     pub kind: ApprovalKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentActivityState {
+    #[default]
+    Idle,
+    Thinking,
+    Planning,
+    RunningCommand,
+    WaitingForShellOutput,
+    WaitingForApproval,
+    ReadingFiles,
+    WritingFiles,
+    SearchingWorkspace,
+    RunningTests,
+    CompressingContext,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl AgentActivityState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Ready",
+            Self::Thinking => "Thinking",
+            Self::Planning => "Planning",
+            Self::RunningCommand => "Running command",
+            Self::WaitingForShellOutput => "Waiting for shell output",
+            Self::WaitingForApproval => "Waiting for approval",
+            Self::ReadingFiles => "Reading files",
+            Self::WritingFiles => "Writing files",
+            Self::SearchingWorkspace => "Searching workspace",
+            Self::RunningTests => "Running tests",
+            Self::CompressingContext => "Compressing context",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Idle => "●",
+            Self::Thinking => "◌",
+            Self::Planning => "▤",
+            Self::RunningCommand | Self::WaitingForShellOutput => "⚙",
+            Self::WaitingForApproval => "⚑",
+            Self::ReadingFiles => "◈",
+            Self::WritingFiles => "✎",
+            Self::SearchingWorkspace => "⌕",
+            Self::RunningTests => "⚗",
+            Self::CompressingContext => "🗜",
+            Self::Completed => "✓",
+            Self::Failed => "✕",
+            Self::Cancelled => "⊘",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Thinking
+                | Self::Planning
+                | Self::RunningCommand
+                | Self::WaitingForShellOutput
+                | Self::WaitingForApproval
+                | Self::ReadingFiles
+                | Self::WritingFiles
+                | Self::SearchingWorkspace
+                | Self::RunningTests
+                | Self::CompressingContext
+        )
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+    Cancelled,
+}
+
+impl TodoStatus {
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Pending => "○",
+            Self::InProgress => "●",
+            Self::Completed => "✓",
+            Self::Cancelled => "✕",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::InProgress => "In Progress",
+            Self::Completed => "Completed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+
+    pub fn parse_wire(s: &str) -> Self {
+        match s {
+            "inProgress" | "in_progress" => Self::InProgress,
+            "completed" => Self::Completed,
+            "cancelled" | "canceled" => Self::Cancelled,
+            _ => Self::Pending,
+        }
+    }
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TodoItem {
+    pub id: String,
+    pub conversation_id: String,
+    pub position: i64,
+    pub title: String,
+    pub details: Option<String>,
+    pub status: TodoStatus,
+    pub verified: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanStepRaw {
+    pub step: String,
+    pub status: TodoStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountProfile {
+    pub id: String,
+    pub label: String,
+    pub codex_home: String,
+    pub email: Option<String>,
+    pub plan_type: Option<String>,
+    pub workspace_name: Option<String>,
+    pub auth_state: String,
+    pub rate_limits: Option<RateLimitInfo>,
+    pub last_refreshed_at: Option<i64>,
+    pub is_active: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl AccountProfile {
+    pub fn is_authenticated(&self) -> bool {
+        self.auth_state == "Authenticated" || self.auth_state == "SIGNED IN"
+    }
+
+    pub fn display_identity(&self) -> String {
+        match (&self.email, &self.plan_type) {
+            (Some(e), Some(p)) if !p.is_empty() && p != "unknown" => format!("{e} ({p})"),
+            (Some(e), _) => e.clone(),
+            (None, Some(p)) => format!("ChatGPT ({p})"),
+            (None, None) => self.auth_state.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalChoice {
     AcceptOnce,
@@ -529,7 +725,7 @@ pub fn build_auto_title_prompt(messages: &[Message]) -> String {
         let who = if m.role == MessageRole::User {
             "User"
         } else {
-            "Assistant"
+            "Agent"
         };
         let snippet: String = m.content.trim().chars().take(280).collect();
         excerpt.push_str(&format!("{who}: {snippet}\n"));

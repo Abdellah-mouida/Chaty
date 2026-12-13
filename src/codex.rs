@@ -12,9 +12,9 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::domain::{
-    ApprovalChoice, ApprovalKind, AuthStatus, Conversation, ConversationSource, Message,
-    MessageRole, ModelInfo, PendingApproval, RateLimitCategory, RateLimitInfo, RateLimitWindowInfo,
-    UsageLimitNotice,
+    AgentActivityState, ApprovalChoice, ApprovalKind, AuthStatus, Conversation, ConversationSource,
+    Message, MessageRole, ModelInfo, PendingApproval, PlanStepRaw, RateLimitCategory,
+    RateLimitInfo, RateLimitWindowInfo, TodoStatus, UsageLimitNotice,
 };
 use crate::errors::{ChatyError, Result};
 use crate::security::redact_secrets;
@@ -150,6 +150,23 @@ pub enum CodexEvent {
         thread_id: String,
         turn_id: String,
     },
+    TurnPlanUpdated {
+        thread_id: String,
+        turn_id: String,
+        explanation: Option<String>,
+        steps: Vec<PlanStepRaw>,
+    },
+    CommandOutputDelta {
+        thread_id: String,
+        turn_id: String,
+        item_id: String,
+        delta: String,
+    },
+    FileChangeDelta {
+        thread_id: String,
+        turn_id: String,
+        item_id: String,
+    },
     ApprovalRequest(PendingApproval),
     Warning(String),
     Error {
@@ -221,6 +238,7 @@ type PendingMap =
 #[derive(Debug)]
 pub struct CodexClient {
     child: Mutex<Option<Child>>,
+    child_pid: Option<u32>,
     writer_tx: mpsc::Sender<String>,
     next_id: AtomicI64,
     pending: PendingMap,
@@ -229,6 +247,14 @@ pub struct CodexClient {
 impl CodexClient {
     pub async fn spawn_official(
         codex_bin: &Path,
+        extra_config_overrides: &[String],
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CodexEvent>)> {
+        Self::spawn_official_with_home(codex_bin, None, extra_config_overrides).await
+    }
+
+    pub async fn spawn_official_with_home(
+        codex_bin: &Path,
+        codex_home_override: Option<&Path>,
         extra_config_overrides: &[String],
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CodexEvent>)> {
         let mut args = vec![
@@ -240,13 +266,21 @@ impl CodexClient {
             args.push("-c".to_string());
             args.push(ov.clone());
         }
-        Self::spawn_command(codex_bin, &args).await
+        Self::spawn_command_with_home(codex_bin, &args, codex_home_override).await
     }
 
     /// Spawns a stdio JSON-RPC server process (official codex or mock server in tests).
     pub async fn spawn_command(
         program: &Path,
         args: &[String],
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CodexEvent>)> {
+        Self::spawn_command_with_home(program, args, None).await
+    }
+
+    pub async fn spawn_command_with_home(
+        program: &Path,
+        args: &[String],
+        codex_home_override: Option<&Path>,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CodexEvent>)> {
         let mut cmd = Command::new(program);
         cmd.args(args)
@@ -255,12 +289,20 @@ impl CodexClient {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        if let Some(home) = codex_home_override {
+            cmd.env("CODEX_HOME", home);
+        }
+
         // Enforce account-only billing model: never inherit OPENAI_API_KEY into the primary runtime.
         cmd.env_remove("OPENAI_API_KEY");
 
         let mut child = cmd.spawn().map_err(|e| {
             ChatyError::RuntimeUnavailable(format!("Failed to spawn {}: {e}", program.display()))
         })?;
+        let child_pid = child.id();
 
         let stdin = child
             .stdin
@@ -365,6 +407,7 @@ impl CodexClient {
 
         let client = Arc::new(Self {
             child: Mutex::new(Some(child)),
+            child_pid,
             writer_tx,
             next_id: AtomicI64::new(1),
             pending,
@@ -1023,12 +1066,39 @@ impl CodexClient {
         Ok(())
     }
 
-    pub async fn shutdown(&self) {
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child_pid
+    }
+
+    /// Sends SIGTERM then SIGKILL to the entire child process group on Unix so no shell
+    /// or MCP child processes remain orphaned when cancelling or shutting down.
+    pub async fn terminate_process_group(&self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child_pid {
+            let pgid = format!("-{pid}");
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let mut guard = self.child.lock().await;
         if let Some(mut child) = guard.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+    }
+
+    pub async fn shutdown(&self) {
+        self.terminate_process_group().await;
     }
 }
 
@@ -1649,6 +1719,48 @@ fn parse_server_notification(val: &Value) -> Vec<CodexEvent> {
             item_id: str_field(params, "itemId"),
             message: str_field(params, "message"),
         }],
+        "item/commandExecution/outputDelta" => vec![CodexEvent::CommandOutputDelta {
+            thread_id: str_field(params, "threadId"),
+            turn_id: str_field(params, "turnId"),
+            item_id: str_field(params, "itemId"),
+            delta: str_field(params, "delta"),
+        }],
+        "item/fileChange/outputDelta" => vec![CodexEvent::FileChangeDelta {
+            thread_id: str_field(params, "threadId"),
+            turn_id: str_field(params, "turnId"),
+            item_id: str_field(params, "itemId"),
+        }],
+        "turn/plan/updated" => {
+            let steps = params
+                .get("plan")
+                .and_then(|p| p.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| {
+                            let step = s.get("step")?.as_str()?.trim().to_string();
+                            if step.is_empty() {
+                                return None;
+                            }
+                            let status = s
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .map(TodoStatus::parse_wire)
+                                .unwrap_or(TodoStatus::Pending);
+                            Some(PlanStepRaw { step, status })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            vec![CodexEvent::TurnPlanUpdated {
+                thread_id: str_field(params, "threadId"),
+                turn_id: str_field(params, "turnId"),
+                explanation: params
+                    .get("explanation")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                steps,
+            }]
+        }
         "turn/completed" => {
             let thread_id = str_field(params, "threadId");
             let turn = params.get("turn").unwrap_or(&Value::Null);
@@ -1811,6 +1923,51 @@ fn parse_server_notification(val: &Value) -> Vec<CodexEvent> {
             }]
         }
         _ => vec![],
+    }
+}
+
+pub fn classify_item_activity(item: &Value) -> AgentActivityState {
+    let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match kind {
+        "reasoning" => AgentActivityState::Thinking,
+        "plan" => AgentActivityState::Planning,
+        "fileChange" => AgentActivityState::WritingFiles,
+        "contextCompaction" => AgentActivityState::CompressingContext,
+        "webSearch" => AgentActivityState::SearchingWorkspace,
+        "commandExecution" => {
+            let cmd = item
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if cmd.contains("cargo test")
+                || cmd.contains("pytest")
+                || cmd.contains("npm test")
+                || cmd.contains("vitest")
+                || cmd.contains("jest")
+                || cmd.contains("go test")
+            {
+                AgentActivityState::RunningTests
+            } else if cmd.starts_with("rg ")
+                || cmd.starts_with("grep ")
+                || cmd.starts_with("find ")
+                || cmd.starts_with("fd ")
+                || cmd.contains("ripgrep")
+            {
+                AgentActivityState::SearchingWorkspace
+            } else if cmd.starts_with("cat ")
+                || cmd.starts_with("head ")
+                || cmd.starts_with("tail ")
+                || cmd.starts_with("sed -n")
+                || cmd.starts_with("ls ")
+            {
+                AgentActivityState::ReadingFiles
+            } else {
+                AgentActivityState::RunningCommand
+            }
+        }
+        "mcpToolCall" | "dynamicToolCall" => AgentActivityState::RunningCommand,
+        _ => AgentActivityState::Thinking,
     }
 }
 

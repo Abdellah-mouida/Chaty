@@ -4,12 +4,16 @@ use std::path::Path;
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::domain::{Conversation, ConversationSource, Message, MessageRole, SearchHit};
+use crate::domain::{
+    AccountProfile, AuthFlowState, Conversation, ConversationSource, Message, MessageRole,
+    PlanStepRaw, RateLimitInfo, SearchHit, TodoItem, TodoStatus,
+};
 use crate::errors::{ChatyError, Result};
 use crate::security::ensure_secure_dir;
 
 const MIGRATION_001: &str = include_str!("../migrations/001_init.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_v030.sql");
+const MIGRATION_003: &str = include_str!("../migrations/003_v040.sql");
 
 pub struct Storage {
     conn: Connection,
@@ -109,6 +113,22 @@ impl Storage {
             }
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                params![Utc::now().timestamp()],
+            )
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        }
+
+        if current_version < 3 {
+            let tx = self
+                .conn
+                .transaction()
+                .map_err(|e| ChatyError::Storage(e.to_string()))?;
+            tx.execute_batch(MIGRATION_003)
+                .map_err(|e| ChatyError::Storage(format!("Migration 003 failed: {e}")))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
                 params![Utc::now().timestamp()],
             )
             .map_err(|e| ChatyError::Storage(e.to_string()))?;
@@ -663,12 +683,390 @@ impl Storage {
         for msg in msgs {
             let label = match msg.role {
                 MessageRole::User => "You",
-                MessageRole::Assistant => "Assistant",
+                MessageRole::Assistant => "Agent",
                 MessageRole::Tool => "Tool",
                 MessageRole::System => "System",
             };
             out.push_str(&format!("## {label}\n\n{}\n\n", msg.raw_markdown));
         }
         Ok(out)
+    }
+
+    // --- Structured TODOs ---
+
+    pub fn list_todos(&self, conversation_id: &str) -> Result<Vec<TodoItem>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, conversation_id, position, title, details, status, verified, created_at, updated_at
+                 FROM todos
+                 WHERE conversation_id = ?1
+                 ORDER BY position ASC, created_at ASC",
+            )
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+
+        let rows = stmt
+            .query_map(params![conversation_id], |row| {
+                let status_str: String = row.get(5)?;
+                let verified_i: i64 = row.get(6)?;
+                Ok(TodoItem {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    position: row.get(2)?,
+                    title: row.get(3)?,
+                    details: row.get(4)?,
+                    status: TodoStatus::parse_wire(&status_str),
+                    verified: verified_i != 0,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            })
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+
+        let mut items = Vec::new();
+        for r in rows {
+            items.push(r.map_err(|e| ChatyError::Storage(e.to_string()))?);
+        }
+        Ok(items)
+    }
+
+    pub fn upsert_todo_item(&mut self, item: &TodoItem) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO todos (
+                    id, conversation_id, position, title, details, status, verified, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    item.id,
+                    item.conversation_id,
+                    item.position,
+                    item.title,
+                    item.details,
+                    item.status.as_db_str(),
+                    item.verified as i64,
+                    item.created_at,
+                    item.updated_at,
+                ],
+            )
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn replace_todos_from_plan(
+        &mut self,
+        conversation_id: &str,
+        steps: &[PlanStepRaw],
+    ) -> Result<Vec<TodoItem>> {
+        let now = Utc::now().timestamp();
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM todos WHERE conversation_id = ?1",
+            params![conversation_id],
+        )
+        .map_err(|e| ChatyError::Storage(e.to_string()))?;
+
+        let mut out = Vec::with_capacity(steps.len());
+        for (i, step) in steps.iter().enumerate() {
+            let status = step.status;
+            let verified = status == TodoStatus::Completed;
+            let item = TodoItem {
+                id: format!("todo-{conversation_id}-{i}"),
+                conversation_id: conversation_id.to_string(),
+                position: i as i64,
+                title: step.step.trim().to_string(),
+                details: None,
+                status,
+                verified,
+                created_at: now,
+                updated_at: now,
+            };
+            tx.execute(
+                "INSERT INTO todos (
+                    id, conversation_id, position, title, details, status, verified, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    item.id,
+                    item.conversation_id,
+                    item.position,
+                    item.title,
+                    item.details,
+                    item.status.as_db_str(),
+                    item.verified as i64,
+                    item.created_at,
+                    item.updated_at,
+                ],
+            )
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+            out.push(item);
+        }
+        tx.commit()
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        Ok(out)
+    }
+
+    pub fn set_todo_status(&mut self, id: &str, status: TodoStatus, verified: bool) -> Result<()> {
+        if status == TodoStatus::Completed && !verified {
+            return Err(ChatyError::Security(
+                "Cannot mark TODO item completed without verified completion evidence.".into(),
+            ));
+        }
+        let now = Utc::now().timestamp();
+        self.conn
+            .execute(
+                "UPDATE todos SET status = ?2, verified = ?3, updated_at = ?4 WHERE id = ?1",
+                params![id, status.as_db_str(), verified as i64, now],
+            )
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Retention policy: prunes wholly-completed TODO lists beyond the latest `keep_latest_lists`
+    /// conversations, leaving any list with pending or in-progress tasks untouched.
+    pub fn prune_old_completed_todos(&mut self, keep_latest_lists: usize) -> Result<usize> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT conversation_id, MAX(updated_at) as last_upd
+                 FROM todos
+                 GROUP BY conversation_id
+                 HAVING SUM(CASE WHEN status IN ('pending', 'in_progress') THEN 1 ELSE 0 END) = 0
+                 ORDER BY last_upd DESC",
+            )
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        let completed_convs: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|e| ChatyError::Storage(e.to_string()))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        if completed_convs.len() <= keep_latest_lists {
+            return Ok(0);
+        }
+        let mut deleted = 0usize;
+        for cid in &completed_convs[keep_latest_lists..] {
+            let n = self
+                .conn
+                .execute("DELETE FROM todos WHERE conversation_id = ?1", params![cid])
+                .map_err(|e| ChatyError::Storage(e.to_string()))?;
+            deleted += n;
+        }
+        Ok(deleted)
+    }
+
+    // --- Multi-Account Profiles (non-secret local metadata; credentials stay in isolated CODEX_HOME) ---
+
+    pub fn ensure_default_account(&mut self, default_codex_home: &str) -> Result<AccountProfile> {
+        let existing = self.list_accounts()?;
+        if let Some(active) = existing.iter().find(|a| a.is_active).cloned() {
+            return Ok(active);
+        }
+        if let Some(first) = existing.first().cloned() {
+            self.set_active_account(&first.id)?;
+            return Ok(AccountProfile {
+                is_active: true,
+                ..first
+            });
+        }
+        let now = Utc::now().timestamp();
+        let def = AccountProfile {
+            id: "default".to_string(),
+            label: "Primary Account".to_string(),
+            codex_home: default_codex_home.to_string(),
+            email: None,
+            plan_type: None,
+            workspace_name: None,
+            auth_state: "Unauthenticated".to_string(),
+            rate_limits: None,
+            last_refreshed_at: None,
+            is_active: true,
+            created_at: now,
+            updated_at: now,
+        };
+        self.upsert_account(&def)?;
+        Ok(def)
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<AccountProfile>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, label, codex_home, email, plan_type, workspace_name, auth_state,
+                        quota_json, last_refreshed_at, is_active, created_at, updated_at
+                 FROM accounts
+                 ORDER BY is_active DESC, created_at ASC",
+            )
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let active_i: i64 = row.get(9)?;
+                let rl_json: Option<String> = row.get(7)?;
+                let rate_limits = rl_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<RateLimitInfo>(s).ok());
+                Ok(AccountProfile {
+                    id: row.get(0)?,
+                    label: row.get(1)?,
+                    codex_home: row.get(2)?,
+                    email: row.get(3)?,
+                    plan_type: row.get(4)?,
+                    workspace_name: row.get(5)?,
+                    auth_state: row.get(6)?,
+                    rate_limits,
+                    last_refreshed_at: row.get(8)?,
+                    is_active: active_i != 0,
+                    created_at: row.get(10)?,
+                    updated_at: row.get(11)?,
+                })
+            })
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| ChatyError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_account(&mut self, acct: &AccountProfile) -> Result<()> {
+        let rl_json = acct
+            .rate_limits
+            .as_ref()
+            .and_then(|r| serde_json::to_string(r).ok());
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO accounts (
+                    id, label, codex_home, email, plan_type, workspace_name, auth_state,
+                    quota_json, last_refreshed_at, is_active, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    acct.id,
+                    acct.label,
+                    acct.codex_home,
+                    acct.email,
+                    acct.plan_type,
+                    acct.workspace_name,
+                    acct.auth_state,
+                    rl_json,
+                    acct.last_refreshed_at,
+                    acct.is_active as i64,
+                    acct.created_at,
+                    acct.updated_at,
+                ],
+            )
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn sync_active_account_state(
+        &mut self,
+        account_id: &str,
+        auth: &AuthFlowState,
+        rate_limits: Option<&RateLimitInfo>,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let (email, plan_type, workspace_name, auth_state) = match auth {
+            AuthFlowState::Authenticated {
+                email,
+                plan_type,
+                workspace_name,
+            } => (
+                email.clone(),
+                plan_type.clone(),
+                workspace_name.clone(),
+                "Authenticated".to_string(),
+            ),
+            other => (None, None, None, other.status_badge().to_string()),
+        };
+        let rl_json = rate_limits.and_then(|r| serde_json::to_string(r).ok());
+        self.conn
+            .execute(
+                "UPDATE accounts
+                 SET email = COALESCE(?2, email),
+                     plan_type = COALESCE(?3, plan_type),
+                     workspace_name = COALESCE(?4, workspace_name),
+                     auth_state = ?5,
+                     quota_json = COALESCE(?6, quota_json),
+                     last_refreshed_at = ?7,
+                     updated_at = ?7
+                 WHERE id = ?1",
+                params![
+                    account_id,
+                    email,
+                    plan_type,
+                    workspace_name,
+                    auth_state,
+                    rl_json,
+                    now,
+                ],
+            )
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn set_active_account(&mut self, account_id: &str) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM accounts WHERE id = ?1)",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        if !exists {
+            return Err(ChatyError::Storage(format!(
+                "Account profile not found: {account_id}"
+            )));
+        }
+        tx.execute("UPDATE accounts SET is_active = 0", [])
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        tx.execute(
+            "UPDATE accounts SET is_active = 1, updated_at = ?2 WHERE id = ?1",
+            params![account_id, Utc::now().timestamp()],
+        )
+        .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn rename_account_label(&mut self, account_id: &str, new_label: &str) -> Result<()> {
+        let clean = new_label.trim();
+        if clean.is_empty() {
+            return Err(ChatyError::Config("Account label cannot be empty.".into()));
+        }
+        self.conn
+            .execute(
+                "UPDATE accounts SET label = ?2, updated_at = ?3 WHERE id = ?1",
+                params![account_id, clean, Utc::now().timestamp()],
+            )
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn remove_account(&mut self, account_id: &str) -> Result<()> {
+        let accounts = self.list_accounts()?;
+        if accounts.len() <= 1 {
+            return Err(ChatyError::Config(
+                "Cannot remove the only remaining account profile.".into(),
+            ));
+        }
+        self.conn
+            .execute("DELETE FROM accounts WHERE id = ?1", params![account_id])
+            .map_err(|e| ChatyError::Storage(e.to_string()))?;
+        let remaining = self.list_accounts()?;
+        if !remaining.iter().any(|a| a.is_active)
+            && let Some(first) = remaining.first()
+        {
+            self.set_active_account(&first.id)?;
+        }
+        Ok(())
     }
 }

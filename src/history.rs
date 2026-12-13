@@ -380,7 +380,7 @@ pub fn build_continuation_context(
     for msg in messages.iter().rev() {
         let label = match msg.role {
             MessageRole::User => "User",
-            MessageRole::Assistant => "Assistant",
+            MessageRole::Assistant => "Agent",
             MessageRole::Tool => "Tool",
             MessageRole::System => "System",
         };
