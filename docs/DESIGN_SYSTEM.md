@@ -27,6 +27,14 @@ All UI components consume `ThemeColors` rather than hardcoded hex colors:
 7. `Light` (`light.toml`)
 8. `High Contrast` (`high-contrast.toml` — accessible text contrast with restrained `#4B5668` borders)
 
+## OpenCode-Inspired Messaging & Code Blocks (v0.3.0)
+- **Full-Width Message Bands**: User, Tool, System, and Error messages render in consistent full-width surface bands; Assistant prose renders cleanly without text-sized box artifacts or permanent `[Copy]`/`[Markdown]` clutter.
+- **Contextual Message Actions & Toasts**: Clicking any message opens a keyboard/mouse contextual action dialog (`Copy message`, `Copy as Markdown`, `Copy code block`, `View message text`, `Reuse in composer`); clipboard outcomes surface via auto-dismissing top-right toast notifications (`✓ Message copied` or actionable errors).
+- **Dedicated Code-Block Cards**: Fenced code renders inside bordered syntax-highlighted cards (`┌─ lang ─── ⧉ Copy`) with preserved whitespace/indentation and raw-code copy.
+
+## Quota & Context Status Semantics
+- **Quota & Context Health**: Green (`success`, `<75%` quota / `<65%` context), Yellow/Orange (`warning`, low), Red (`error`, critical/exhausted), and Grey (`text_muted`, unavailable/unknown). Unavailable runtime values are never fabricated.
+
 ## Color Capability Degradation
 - Respects `NO_COLOR` (disables ANSI/RGB colors, preserves bold/underline semantic cues).
 - Detects `COLORTERM=truecolor|24bit` (RGB), 256-color (`xterm-256color`), and 16-color ANSI fallback, mapping hex tokens down gracefully.

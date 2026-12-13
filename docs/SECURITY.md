@@ -26,6 +26,12 @@ Chaty handles untrusted external inputs across four boundaries:
 - Reads `conversations.json` (and sharded `conversations-*.json` if present) directly from bounded memory streams without executing scripts or active content.
 - Imported content is marked read-only data and never treated as trusted instructions.
 
+### Workspace & Agent Permission Enforcement
+- Startup working directory is detected from the launch `cwd` (`WorkspaceManager::detect_startup`) and never silently redirected to `$HOME`.
+- Safe defaults: workspace reads are `Allow Workspace`; file creation, writes, modifications, and external filesystem paths default to `Deny`; command execution and MCP tools default to `Ask Every Time`.
+- Backend `WorkspaceManager::authorize` enforces these rules on incoming Codex approval requests (`item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, `item/permissions/requestApproval`, `mcpServer/elicitation/request`), automatically declining denied operations and surfacing interactive approval prompts for gated actions.
+- Protected Chaty paths (`~/.config/chaty`, `~/.local/share/chaty`) are unconditionally denied for agent write/modify/command operations so the agent cannot alter its own permission settings or database.
+
 ### Tool & MCP Permission Policy
 - Chaty starts threads with conservative defaults (`approvalPolicy: "untrusted"` / `"on-request"`, `sandbox: "read-only"` unless user explicitly changes sandbox in settings).
 - Server-initiated requests (`item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, `item/permissions/requestApproval`, `mcpServer/elicitation/request`) always surface an interactive modal approval prompt and default to decline on dismiss/Esc.

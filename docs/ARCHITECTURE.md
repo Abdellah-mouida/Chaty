@@ -12,15 +12,17 @@ Chaty is an independent, native Linux terminal AI conversation client written in
           |
           v
     src/app.rs (Async event loop: Terminal + Runtime + Background tasks)
-      ├── src/ui/          Ratatui TUI (Welcome, Chat, Sidebar, Composer, Palette, Integrations, Settings, Help)
-      ├── src/theme/       Semantic theme tokens + 8 built-in themes + NO_COLOR / 256 / ANSI fallback
-      ├── src/clipboard/   Wayland (wl-copy), X11 (xclip/xsel), OSC52, availability fallback
-      ├── src/history/     Official ChatGPT ZIP export importer + safe extraction + context continuation
-      ├── src/storage/     SQLite (rusqlite bundled) with WAL, migrations, FTS5/LIKE search
-      ├── src/mcp/         MCP server registry, approval gating, capability & status model
-      ├── src/plugins/     Plugin manifest registry & permission-gated integration adapter
-      ├── src/security/    XDG 0700/0600 paths, atomic writes, path validation, log redaction
-      └── src/codex/       Isolated Codex App Server process manager & JSON-RPC stdio client
+      ├── src/ui/          Ratatui TUI (Welcome, OpenCode-inspired Chat, Sidebar, Composer, Toasts, 12-Section Settings)
+      ├── src/workspace.rs Startup CWD workspace detection, git branch, intent classification & permission enforcement
+      ├── src/dcp.rs       Native Dynamic Context Pruning engine + Codex `thread/compact/start` integration
+      ├── src/theme.rs     Semantic theme tokens + 8 built-in themes + 4 AMOLED accents + NO_COLOR / 256 / ANSI fallback
+      ├── src/clipboard.rs Wayland (wl-copy), X11 (xclip/xsel), OSC52, availability fallback
+      ├── src/history.rs   Official ChatGPT ZIP export importer + safe extraction + context continuation
+      ├── src/storage.rs   SQLite (rusqlite bundled) with WAL, migrations (001/002), FTS5 search, manual-title locks
+      ├── src/mcp.rs       MCP server registry, approval gating, capability & status model
+      ├── src/plugins.rs   Plugin manifest registry & permission-gated integration adapter
+      ├── src/security.rs  XDG 0700/0600 paths, atomic writes, path validation, log redaction
+      └── src/codex.rs     Isolated Codex App Server process manager & JSON-RPC stdio client
                 |
                 v
          codex app-server (JSONL stdio)
