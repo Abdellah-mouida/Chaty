@@ -5,16 +5,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors::{ChatyError, Result};
 use crate::security::write_atomic_secure;
+use crate::workspace::WorkspacePermissions;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub theme: String,
     pub selected_model: Option<String>,
+    pub auto_name_conversations: bool,
     pub appearance: AppearanceConfig,
     pub clipboard: ClipboardConfig,
     pub security: SecurityConfig,
     pub keybindings: KeybindingsConfig,
+    pub workspace: WorkspacePermissions,
+    pub dcp: DcpConfig,
 }
 
 impl Default for AppConfig {
@@ -22,10 +26,109 @@ impl Default for AppConfig {
         Self {
             theme: "amoled".to_string(),
             selected_model: None,
+            auto_name_conversations: true,
             appearance: AppearanceConfig::default(),
             clipboard: ClipboardConfig::default(),
             security: SecurityConfig::default(),
             keybindings: KeybindingsConfig::default(),
+            workspace: WorkspacePermissions::default(),
+            dcp: DcpConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DcpStrategy {
+    #[default]
+    Balanced,
+    DeduplicateTools,
+    PurgeErrors,
+    CodexCompaction,
+}
+
+impl DcpStrategy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced (Prune + Compact)",
+            Self::DeduplicateTools => "Deduplicate Tool Outputs",
+            Self::PurgeErrors => "Purge Stale Tool Errors",
+            Self::CodexCompaction => "Codex Server Compaction",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Balanced => Self::DeduplicateTools,
+            Self::DeduplicateTools => Self::PurgeErrors,
+            Self::PurgeErrors => Self::CodexCompaction,
+            Self::CodexCompaction => Self::Balanced,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DcpConfig {
+    pub enabled: bool,
+    pub auto_compress: bool,
+    pub max_context_threshold: u64,
+    pub min_context_threshold: u64,
+    pub strategy: DcpStrategy,
+    pub turn_protection: usize,
+    pub show_notifications: bool,
+}
+
+impl Default for DcpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_compress: true,
+            max_context_threshold: 210_000,
+            min_context_threshold: 150_000,
+            strategy: DcpStrategy::Balanced,
+            turn_protection: 4,
+            show_notifications: true,
+        }
+    }
+}
+
+impl DcpConfig {
+    pub fn validate(&self, model_capacity: Option<u64>) -> Result<()> {
+        if self.min_context_threshold == 0 || self.max_context_threshold == 0 {
+            return Err(ChatyError::Config(
+                "DCP thresholds must be greater than zero.".into(),
+            ));
+        }
+        if self.min_context_threshold >= self.max_context_threshold {
+            return Err(ChatyError::Config(format!(
+                "DCP minimum threshold ({}) must be lower than maximum threshold ({}).",
+                self.min_context_threshold, self.max_context_threshold
+            )));
+        }
+        if let Some(cap) = model_capacity
+            && self.max_context_threshold > cap
+        {
+            return Err(ChatyError::Config(format!(
+                "DCP maximum threshold ({}) exceeds active model context capacity ({cap}).",
+                self.max_context_threshold
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns `(effective_max, effective_min)` clamped safely to model capacity if smaller.
+    pub fn effective_thresholds(&self, model_capacity: Option<u64>) -> (u64, u64) {
+        match model_capacity {
+            Some(cap) if cap > 0 && self.max_context_threshold > cap => {
+                let eff_max = ((cap as f64) * 0.85) as u64;
+                let eff_min = ((cap as f64) * 0.60) as u64;
+                (
+                    eff_max.max(2),
+                    eff_min.max(1).min(eff_max.saturating_sub(1)),
+                )
+            }
+            _ => (self.max_context_threshold, self.min_context_threshold),
         }
     }
 }
