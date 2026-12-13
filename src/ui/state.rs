@@ -7,14 +7,16 @@ use crate::clipboard::ClipboardDiagnostics;
 use crate::config::{AmoledAccent, AppConfig};
 use crate::dcp::DcpEngine;
 use crate::domain::{
-    AuthFlowState, CodeBlockEntry, ConnectionState, ContextUsageState, Conversation, Message,
-    MessageRole, ModelInfo, PendingApproval, RateLimitInfo, SearchHit, UsageLimitNotice,
+    AccountProfile, AgentActivityState, ApprovalKind, AuthFlowState, CodeBlockEntry,
+    ConnectionState, ContextUsageState, Conversation, Message, MessageRole, ModelInfo,
+    PendingApproval, RateLimitInfo, SearchHit, TodoItem, UsageLimitNotice,
 };
 use crate::markdown::extract_code_blocks;
 use crate::mcp::UnifiedMcpServer;
 use crate::plugins::InstalledPluginState;
 use crate::ui::anim::AnimationState;
 use crate::ui::composer::Composer;
+use crate::ui::slash::{SlashCommand, filter_slash_commands};
 use crate::workspace::{TurnIntent, WorkspaceManager};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,13 +48,13 @@ pub enum SettingsCategory {
     General,
     Appearance,
     Models,
-    AccountAndQuota,
+    Accounts,
+    Quota,
     Context,
     Dcp,
     Workspace,
     AgentPermissions,
-    Integrations,
-    Clipboard,
+    Mcp,
     KeyboardAndMouse,
     Advanced,
 }
@@ -62,13 +64,13 @@ impl SettingsCategory {
         Self::General,
         Self::Appearance,
         Self::Models,
-        Self::AccountAndQuota,
+        Self::Accounts,
+        Self::Quota,
         Self::Context,
         Self::Dcp,
         Self::Workspace,
         Self::AgentPermissions,
-        Self::Integrations,
-        Self::Clipboard,
+        Self::Mcp,
         Self::KeyboardAndMouse,
         Self::Advanced,
     ];
@@ -78,13 +80,13 @@ impl SettingsCategory {
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Models => "Models",
-            Self::AccountAndQuota => "Account & Quota",
+            Self::Accounts => "Accounts",
+            Self::Quota => "Quota",
             Self::Context => "Context",
             Self::Dcp => "DCP",
             Self::Workspace => "Workspace",
             Self::AgentPermissions => "Agent Permissions",
-            Self::Integrations => "MCP & Integrations",
-            Self::Clipboard => "Clipboard",
+            Self::Mcp => "MCP",
             Self::KeyboardAndMouse => "Keyboard & Mouse",
             Self::Advanced => "Advanced",
         }
@@ -109,6 +111,9 @@ pub enum Modal {
     ThemeSelector {
         selected: usize,
     },
+    AccentSelector {
+        selected: usize,
+    },
     Search {
         query: String,
         hits: Vec<SearchHit>,
@@ -126,7 +131,10 @@ pub enum Modal {
         cursor: usize,
         preview_text: String,
     },
-    Approval(PendingApproval),
+    Approval {
+        req: PendingApproval,
+        selected: usize,
+    },
     AddMcpServer {
         is_http: bool,
         name: String,
@@ -165,6 +173,22 @@ pub enum Modal {
         active_field: usize,
         error: Option<String>,
     },
+    ConfirmDeleteConversation {
+        conv_id: String,
+        title: String,
+        selected: usize,
+    },
+    TodoInspector {
+        selected: usize,
+    },
+    AddAccount {
+        label_input: String,
+        error: Option<String>,
+    },
+    RenameAccount {
+        account_id: String,
+        label_input: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +198,35 @@ pub enum MessageActionKind {
     CopyCodeBlock(usize),
     ViewText,
     ReuseInComposer,
+}
+
+pub fn approval_default_selected(
+    req: &PendingApproval,
+    workspace: &crate::workspace::WorkspaceManager,
+) -> usize {
+    match &req.kind {
+        ApprovalKind::FileChange { reason, grant_root } => {
+            let outside_ws = grant_root
+                .as_deref()
+                .is_some_and(|r| !workspace.is_inside_workspace(std::path::Path::new(r)));
+            let destructive = reason.as_deref().is_some_and(|r| {
+                let l = r.to_lowercase();
+                l.contains("delete")
+                    || l.contains("remove")
+                    || l.contains("overwrite")
+                    || l.contains("outside")
+            });
+            if outside_ws || destructive {
+                2 // Deny focused for unsafe/external file operations
+            } else {
+                0 // Yes focused for ordinary workspace file operations (explicit Enter/Click still required)
+            }
+        }
+        ApprovalKind::UserInput { .. } => 0,
+        ApprovalKind::CommandExecution { .. }
+        | ApprovalKind::Permissions { .. }
+        | ApprovalKind::McpElicitation { .. } => 2, // Deny focused by default
+    }
 }
 
 pub fn message_actions_for(msg: &Message) -> Vec<(MessageActionKind, String)> {
@@ -288,12 +341,12 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         action: PaletteAction::CycleAmoledAccent,
     },
     PaletteCommand {
-        label: "Copy Assistant Response (Plain Text)",
+        label: "Copy Agent Response (Plain Text)",
         shortcut: "y",
         action: PaletteAction::CopyResponse,
     },
     PaletteCommand {
-        label: "Copy Assistant Response (Markdown)",
+        label: "Copy Agent Response (Markdown)",
         shortcut: "Ctrl+Shift+C",
         action: PaletteAction::CopyMarkdown,
     },
@@ -349,9 +402,14 @@ pub enum SettingsToggle {
     SignInBrowser,
     SignInDevice,
     SignOut,
+    AddAccount,
+    SwitchSelectedAccount,
+    RenameSelectedAccount,
+    RemoveSelectedAccount,
     RefreshQuota,
     OpenModels,
     OpenThemes,
+    OpenAccentSelector,
     ToggleAutoNaming,
     ToggleSidebar,
     ToggleAnimations,
@@ -384,6 +442,7 @@ pub struct UiLayoutAreas {
     pub top_bar_theme: Option<Rect>,
     pub top_bar_quota: Option<Rect>,
     pub top_bar_workspace: Option<Rect>,
+    pub top_bar_cancel_btn: Option<Rect>,
 
     pub welcome_browser_btn: Option<Rect>,
     pub welcome_device_btn: Option<Rect>,
@@ -394,6 +453,7 @@ pub struct UiLayoutAreas {
     pub sidebar_new_chat_btn: Option<Rect>,
     pub sidebar_tabs: Vec<(SidebarFilter, Rect)>,
     pub sidebar_items: Vec<(usize, Rect)>,
+    pub sidebar_todo_items: Vec<(usize, Rect)>,
     pub sidebar_quota_area: Option<Rect>,
     pub sidebar_nav_integrations: Option<Rect>,
     pub sidebar_nav_settings: Option<Rect>,
@@ -406,6 +466,7 @@ pub struct UiLayoutAreas {
 
     pub composer_area: Option<Rect>,
     pub composer_send_btn: Option<Rect>,
+    pub slash_items: Vec<(usize, Rect)>,
 
     pub modal_area: Option<Rect>,
     pub modal_items: Vec<(usize, Rect)>,
@@ -415,6 +476,7 @@ pub struct UiLayoutAreas {
     pub settings_categories: Vec<(SettingsCategory, Rect)>,
     pub settings_accent_swatches: Vec<(AmoledAccent, Rect)>,
     pub settings_toggles: Vec<(SettingsToggle, Rect)>,
+    pub accounts_rows: Vec<(usize, Rect)>,
 
     pub integrations_tabs: Vec<(IntegrationsTab, Rect)>,
     pub integrations_items: Vec<(usize, Rect)>,
@@ -454,7 +516,19 @@ pub struct UiState {
     pub dcp_engine: DcpEngine,
     pub workspace: WorkspaceManager,
     pub last_turn_intent: Option<TurnIntent>,
+    pub activity: AgentActivityState,
+    pub active_command_output: String,
     pub auto_naming_in_flight: HashSet<String>,
+
+    pub accounts: Vec<AccountProfile>,
+    pub accounts_selected: usize,
+    pub active_account_id: String,
+
+    pub todos: Vec<TodoItem>,
+    pub todo_selected: usize,
+    pub slash_selected: usize,
+    pub slash_dismissed: bool,
+    pub cancelling: bool,
 
     pub conversations: Vec<Conversation>,
     pub active_conversation: Option<Conversation>,
@@ -516,7 +590,17 @@ impl UiState {
             dcp_engine: DcpEngine::default(),
             workspace: WorkspaceManager::detect_startup(),
             last_turn_intent: None,
+            activity: AgentActivityState::Idle,
+            active_command_output: String::new(),
             auto_naming_in_flight: HashSet::new(),
+            accounts: Vec::new(),
+            accounts_selected: 0,
+            active_account_id: "default".to_string(),
+            todos: Vec::new(),
+            todo_selected: 0,
+            slash_selected: 0,
+            slash_dismissed: false,
+            cancelling: false,
             conversations: Vec::new(),
             active_conversation: None,
             messages: Vec::new(),
@@ -624,6 +708,22 @@ impl UiState {
             .iter()
             .filter(|cmd| fuzzy_match(&cmd.label.to_lowercase(), &q))
             .collect()
+    }
+
+    pub fn set_activity(&mut self, next: AgentActivityState) {
+        self.anim.ops.generating_response = next.is_active();
+        self.activity = next;
+    }
+
+    pub fn slash_suggestions(&self) -> Vec<&'static SlashCommand> {
+        filter_slash_commands(&self.composer.text())
+    }
+
+    pub fn active_account_profile(&self) -> Option<&AccountProfile> {
+        self.accounts
+            .iter()
+            .find(|a| a.id == self.active_account_id)
+            .or_else(|| self.accounts.iter().find(|a| a.is_active))
     }
 
     pub fn effective_model_display(&self) -> String {

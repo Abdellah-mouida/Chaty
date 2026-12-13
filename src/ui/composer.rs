@@ -26,6 +26,18 @@ impl Composer {
         }
     }
 
+    pub fn is_slash_mode(&self) -> bool {
+        self.lines.len() == 1 && self.lines[0].starts_with('/')
+    }
+
+    pub fn slash_query(&self) -> &str {
+        if self.is_slash_mode() {
+            &self.lines[0]
+        } else {
+            ""
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.lines.len() == 1 && self.lines[0].is_empty()
     }

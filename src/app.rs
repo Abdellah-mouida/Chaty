@@ -15,14 +15,15 @@ use tokio::sync::mpsc;
 
 use crate::clipboard::ClipboardService;
 use crate::codex::{
-    CodexClient, CodexEvent, LoginStartResult, McpServerRuntimeStatus, find_codex_executable,
-    parse_thread_item_to_message,
+    CodexClient, CodexEvent, LoginStartResult, McpServerRuntimeStatus, classify_item_activity,
+    find_codex_executable, parse_thread_item_to_message,
 };
 use crate::config::{AmoledAccent, AppConfig, DcpConfig};
 use crate::domain::{
-    ApprovalChoice, ApprovalKind, AuthFlowState, AuthStatus, ConnectionState, ContextUsageState,
-    Conversation, ConversationSource, Message, MessageRole, ModelInfo, RateLimitInfo,
-    UsageLimitNotice, build_auto_title_prompt, sanitize_generated_title, should_auto_name,
+    AgentActivityState, ApprovalChoice, ApprovalKind, AuthFlowState, AuthStatus, ConnectionState,
+    ContextUsageState, Conversation, ConversationSource, Message, MessageRole, ModelInfo,
+    PendingApproval, RateLimitInfo, TodoStatus, UsageLimitNotice, build_auto_title_prompt,
+    sanitize_generated_title, should_auto_name,
 };
 use crate::errors::{ChatyError, Result};
 use crate::history::{ImportLimits, build_continuation_context, parse_chatgpt_export_zip};
@@ -34,7 +35,13 @@ use crate::plugins::PluginRegistry;
 use crate::security::{AppPaths, open_url_in_browser, validate_https_url};
 use crate::storage::Storage;
 use crate::theme::{ThemeManager, detect_color_depth};
-use crate::ui::state::{MessageActionKind, SettingsToggle, message_actions_for, rect_contains};
+use crate::ui::slash::{
+    SlashCommandAction, SlashCommandLookup, filter_slash_commands, resolve_slash_command,
+};
+use crate::ui::state::{
+    MessageActionKind, SettingsToggle, approval_default_selected, message_actions_for,
+    rect_contains,
+};
 use crate::ui::{
     IntegrationsTab, MainFocus, Modal, PaletteAction, Screen, SettingsCategory, SidebarFilter,
     UiState, render_app,
@@ -73,17 +80,34 @@ pub enum InternalAction {
 }
 
 struct TerminalRestoreGuard {
-    mouse_enabled: bool,
+    _marker: (),
 }
 
 impl Drop for TerminalRestoreGuard {
     fn drop(&mut self) {
-        if self.mouse_enabled {
-            let _ = execute!(std::io::stdout(), DisableMouseCapture);
-        }
-        let _ = execute!(std::io::stdout(), DisableFocusChange, DisableBracketedPaste);
-        ratatui::restore();
+        restore_terminal_modes();
     }
+}
+
+pub fn restore_terminal_modes() {
+    let _ = execute!(
+        std::io::stdout(),
+        DisableMouseCapture,
+        DisableFocusChange,
+        DisableBracketedPaste
+    );
+    ratatui::restore();
+}
+
+fn install_panic_restore_hook() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal_modes();
+            prev(info);
+        }));
+    });
 }
 
 pub struct AppRuntime {
@@ -118,11 +142,24 @@ impl AppRuntime {
             ClipboardService::new(config.clipboard.provider, config.clipboard.osc52_fallback);
         let mcp_cfg = McpConfigFile::load_or_default(&paths.mcp_file)?;
         let plugins = PluginRegistry::load_or_init(&paths.plugins_file)?;
-        let storage = Storage::open(&paths.db_file)?;
+        let mut storage = Storage::open(&paths.db_file)?;
+        let default_codex_home = std::env::var("HOME")
+            .map(|h| format!("{h}/.codex"))
+            .unwrap_or_else(|_| ".codex".to_string());
+        storage.ensure_default_account(&default_codex_home)?;
+        let _ = storage.prune_old_completed_todos(7);
+        let accounts = storage.list_accounts()?;
+        let active_account_id = accounts
+            .iter()
+            .find(|a| a.is_active)
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| "default".to_string());
         let conversations = storage.list_conversations(None, true, false, 200, 0)?;
 
         let mut state = UiState::new(config, clipboard.diagnostics(), theme_mgr.list());
         state.conversations = conversations;
+        state.accounts = accounts;
+        state.active_account_id = active_account_id;
         state.mcp_servers = merge_mcp_view(&mcp_cfg, &[]);
         state.plugins = plugins.state.plugins.values().cloned().collect();
 
@@ -209,6 +246,13 @@ impl AppRuntime {
         self.state.anim.ops.initializing_runtime = true;
         self.state.set_auth(AuthFlowState::RefreshingSession);
 
+        let codex_home_override = self
+            .state
+            .accounts
+            .iter()
+            .find(|a| a.id == self.state.active_account_id)
+            .filter(|a| !a.codex_home.is_empty())
+            .map(|a| PathBuf::from(&a.codex_home));
         let tx = self.action_tx.clone();
         tokio::spawn(async move {
             let Some(codex_bin) = find_codex_executable() else {
@@ -217,7 +261,13 @@ impl AppRuntime {
                 ));
                 return;
             };
-            match CodexClient::spawn_official(&codex_bin, &[]).await {
+            match CodexClient::spawn_official_with_home(
+                &codex_bin,
+                codex_home_override.as_deref(),
+                &[],
+            )
+            .await
+            {
                 Ok((client, rx)) => match client.initialize().await {
                     Ok(init) => {
                         let _ = tx.send(InternalAction::RuntimeConnected {
@@ -296,14 +346,15 @@ impl AppRuntime {
     }
 
     pub async fn run_tui(mut self) -> Result<()> {
+        install_panic_restore_hook();
         let mut terminal = ratatui::init();
         self.mouse_captured = self.state.config.appearance.mouse_enabled;
-        let mut guard = TerminalRestoreGuard {
-            mouse_enabled: self.mouse_captured,
-        };
+        let guard = TerminalRestoreGuard { _marker: () };
         let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
         if self.mouse_captured {
             let _ = execute!(std::io::stdout(), EnableMouseCapture);
+        } else {
+            let _ = execute!(std::io::stdout(), DisableMouseCapture);
         }
 
         self.spawn_connect_runtime();
@@ -378,7 +429,6 @@ impl AppRuntime {
                     }
                 }
             }
-            guard.mouse_enabled = self.mouse_captured;
         };
 
         if let Some(client) = self.codex.take() {
@@ -489,6 +539,15 @@ impl AppRuntime {
                             plan_type,
                             workspace_name,
                         });
+                        let active_id = self.state.active_account_id.clone();
+                        let _ = self.storage.sync_active_account_state(
+                            &active_id,
+                            &self.state.auth,
+                            self.state.rate_limits.as_ref(),
+                        );
+                        if let Ok(accts) = self.storage.list_accounts() {
+                            self.state.accounts = accts;
+                        }
                         if self.state.screen == Screen::Welcome {
                             self.state.screen = Screen::Main;
                         }
@@ -611,6 +670,8 @@ impl AppRuntime {
                             title_input.push_str(&text)
                         }
                         Modal::ChangeWorkspace { path_input, .. } => path_input.push_str(&text),
+                        Modal::AddAccount { label_input, .. } => label_input.push_str(&text),
+                        Modal::RenameAccount { label_input, .. } => label_input.push_str(&text),
                         Modal::DcpThresholdEdit {
                             max_input,
                             min_input,
@@ -632,6 +693,7 @@ impl AppRuntime {
                     && self.state.auth.is_authenticated()
                 {
                     self.state.composer.insert_str(&text);
+                    self.state.slash_dismissed = false;
                 }
             }
             TermEvent::Key(key) if key.kind == KeyEventKind::Press => {
@@ -827,7 +889,7 @@ impl AppRuntime {
                     .top_bar_account
                     .is_some_and(|r| rect_contains(r, col, row))
                 {
-                    self.state.settings_category = SettingsCategory::AccountAndQuota;
+                    self.state.settings_category = SettingsCategory::Accounts;
                     self.state.screen = Screen::Settings;
                     return;
                 }
@@ -842,8 +904,17 @@ impl AppRuntime {
                         .sidebar_quota_area
                         .is_some_and(|r| rect_contains(r, col, row))
                 {
-                    self.state.settings_category = SettingsCategory::AccountAndQuota;
+                    self.state.settings_category = SettingsCategory::Quota;
                     self.state.screen = Screen::Settings;
+                    return;
+                }
+                if self
+                    .state
+                    .layout
+                    .top_bar_cancel_btn
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    self.cancel_active_operation().await;
                     return;
                 }
                 if self
@@ -898,6 +969,13 @@ impl AppRuntime {
                         return;
                     }
                 }
+                for (idx, rect) in self.state.layout.sidebar_todo_items.clone() {
+                    if rect_contains(rect, col, row) {
+                        self.state.todo_selected = idx;
+                        self.state.modal = Some(Modal::TodoInspector { selected: idx });
+                        return;
+                    }
+                }
                 if self
                     .state
                     .layout
@@ -925,6 +1003,21 @@ impl AppRuntime {
                     self.state.screen = Screen::Help;
                     return;
                 }
+                for (idx, rect) in self.state.layout.slash_items.clone() {
+                    if rect_contains(rect, col, row) {
+                        let q = self.state.composer.slash_query();
+                        let normalized = format!("/{q}");
+                        let matches = filter_slash_commands(&normalized);
+                        if let Some(cmd) = matches.get(idx) {
+                            let cmd_name = cmd.name.to_string();
+                            self.state.composer.clear();
+                            self.state.slash_dismissed = false;
+                            self.state.slash_selected = 0;
+                            self.execute_slash_command(&cmd_name).await;
+                        }
+                        return;
+                    }
+                }
                 for (b_idx, rect) in self.state.layout.code_block_copy.clone() {
                     if rect_contains(rect, col, row) {
                         self.state.focused_code_block_idx = Some(b_idx);
@@ -946,8 +1039,10 @@ impl AppRuntime {
                     .composer_send_btn
                     .is_some_and(|r| rect_contains(r, col, row))
                 {
-                    if let Some(text) = self.state.composer.submit() {
-                        self.send_user_message(text).await;
+                    if self.state.activity.is_active() {
+                        self.cancel_active_operation().await;
+                    } else if let Some(text) = self.state.composer.submit() {
+                        self.send_or_slash(text).await;
                     }
                     return;
                 }
@@ -985,9 +1080,20 @@ impl AppRuntime {
                         return;
                     }
                 }
+                for (idx, rect) in self.state.layout.accounts_rows.clone() {
+                    if rect_contains(rect, col, row) {
+                        self.state.accounts_selected = idx;
+                        return;
+                    }
+                }
                 for (acc, rect) in self.state.layout.settings_accent_swatches.clone() {
                     if rect_contains(rect, col, row) {
-                        self.set_amoled_accent(acc);
+                        if ThemeManager::is_default_theme(&self.state.config.theme) {
+                            self.set_amoled_accent(acc);
+                        } else {
+                            self.state
+                                .set_toast("Accent variants apply only to Chaty Default.", true);
+                        }
                         return;
                     }
                 }
@@ -1047,7 +1153,7 @@ impl AppRuntime {
             && !rect_contains(area, col, row)
         {
             // Click outside non-blocking dialog closes it cleanly.
-            if !matches!(self.state.modal, Some(Modal::Approval(_))) {
+            if !matches!(self.state.modal, Some(Modal::Approval { .. })) {
                 self.state.modal = None;
             }
             return;
@@ -1059,11 +1165,8 @@ impl AppRuntime {
             .modal_cancel_btn
             .is_some_and(|r| rect_contains(r, col, row))
         {
-            if let Some(Modal::Approval(req)) = self.state.modal.take()
-                && let Some(client) = &self.codex
-            {
-                let _ = client
-                    .respond_approval(req.rpc_id, &req.kind, ApprovalChoice::Decline)
+            if let Some(Modal::Approval { req, .. }) = self.state.modal.take() {
+                self.resolve_approval_modal(req, ApprovalChoice::Decline)
                     .await;
             } else {
                 self.state.modal = None;
@@ -1078,12 +1181,16 @@ impl AppRuntime {
             .is_some_and(|r| rect_contains(r, col, row))
         {
             match self.state.modal.take() {
-                Some(Modal::Approval(req)) => {
-                    if let Some(client) = &self.codex {
-                        let _ = client
-                            .respond_approval(req.rpc_id, &req.kind, ApprovalChoice::AcceptOnce)
-                            .await;
-                    }
+                Some(Modal::Approval { req, selected }) => {
+                    let choice = match selected {
+                        0 => ApprovalChoice::AcceptOnce,
+                        1 => ApprovalChoice::AcceptForSession,
+                        _ => ApprovalChoice::Decline,
+                    };
+                    self.resolve_approval_modal(req, choice).await;
+                }
+                Some(Modal::ConfirmDeleteConversation { conv_id, .. }) => {
+                    self.delete_conversation_confirmed(&conv_id).await;
                 }
                 Some(Modal::ContinueImport {
                     source_conv_id,
@@ -1143,12 +1250,27 @@ impl AppRuntime {
                             }
                         }
                     }
+                    Modal::Approval { req, .. } => {
+                        let choice = match idx {
+                            0 => ApprovalChoice::AcceptOnce,
+                            1 => ApprovalChoice::AcceptForSession,
+                            _ => ApprovalChoice::Decline,
+                        };
+                        self.resolve_approval_modal(req, choice).await;
+                    }
                     Modal::ThemeSelector { .. } => {
                         if let Some((id, name)) = self.state.available_themes.get(idx).cloned() {
-                            self.state.config.theme = id;
-                            let _ = self.state.config.save(&self.paths.config_file);
-                            self.state.set_toast(format!("Theme: {name}"), false);
+                            self.apply_theme_selection(&id, &name);
                         }
+                    }
+                    Modal::AccentSelector { .. } => {
+                        if let Some(&acc) = AmoledAccent::ALL.get(idx) {
+                            self.set_amoled_accent(acc);
+                        }
+                    }
+                    Modal::TodoInspector { .. } => {
+                        self.toggle_todo_at(idx);
+                        self.state.modal = Some(Modal::TodoInspector { selected: idx });
                     }
                     Modal::Search { hits, .. } => {
                         if let Some(hit) = hits.get(idx)
@@ -1195,11 +1317,64 @@ impl AppRuntime {
                 self.start_device_code_login();
             }
             SettingsToggle::SignOut => self.logout().await,
+            SettingsToggle::AddAccount => {
+                self.state.modal = Some(Modal::AddAccount {
+                    label_input: String::new(),
+                    error: None,
+                });
+            }
+            SettingsToggle::SwitchSelectedAccount => {
+                if let Some(acct) = self
+                    .state
+                    .accounts
+                    .get(self.state.accounts_selected)
+                    .cloned()
+                {
+                    self.switch_active_account(&acct.id).await;
+                }
+            }
+            SettingsToggle::RenameSelectedAccount => {
+                if let Some(acct) = self
+                    .state
+                    .accounts
+                    .get(self.state.accounts_selected)
+                    .cloned()
+                {
+                    self.state.modal = Some(Modal::RenameAccount {
+                        account_id: acct.id,
+                        label_input: acct.label,
+                    });
+                }
+            }
+            SettingsToggle::RemoveSelectedAccount => {
+                if let Some(acct) = self
+                    .state
+                    .accounts
+                    .get(self.state.accounts_selected)
+                    .cloned()
+                {
+                    self.remove_account(&acct.id);
+                }
+            }
             SettingsToggle::OpenModels => {
                 self.state.modal = Some(Modal::ModelSelector { selected: 0 });
             }
             SettingsToggle::OpenThemes => {
                 self.state.modal = Some(Modal::ThemeSelector { selected: 0 });
+            }
+            SettingsToggle::OpenAccentSelector => {
+                if ThemeManager::is_default_theme(&self.state.config.theme) {
+                    let sel = AmoledAccent::ALL
+                        .iter()
+                        .position(|a| *a == self.state.config.appearance.amoled_accent)
+                        .unwrap_or(0);
+                    self.state.modal = Some(Modal::AccentSelector { selected: sel });
+                } else {
+                    self.state.set_toast(
+                        "Accent variants are only available for Chaty Default.",
+                        true,
+                    );
+                }
             }
             SettingsToggle::ToggleSidebar => {
                 self.state.sidebar_visible = !self.state.sidebar_visible;
@@ -1221,6 +1396,13 @@ impl AppRuntime {
                     let _ = execute!(std::io::stdout(), DisableMouseCapture);
                 }
                 let _ = self.state.config.save(&self.paths.config_file);
+                self.state.set_toast(
+                    format!(
+                        "Mouse mode: {}",
+                        self.state.config.appearance.mouse_mode_label()
+                    ),
+                    false,
+                );
             }
             SettingsToggle::ImportArchive => {
                 self.state.modal = Some(Modal::ImportArchive {
@@ -1346,10 +1528,89 @@ impl AppRuntime {
     }
 
     pub fn set_amoled_accent(&mut self, accent: AmoledAccent) {
+        if !ThemeManager::is_default_theme(&self.state.config.theme) {
+            self.state.set_toast(
+                "Accent variants are only available for Chaty Default.",
+                true,
+            );
+            return;
+        }
         self.state.config.appearance.amoled_accent = accent;
         let _ = self.state.config.save(&self.paths.config_file);
         self.state
-            .set_toast(format!("AMOLED accent: {}", accent.label()), false);
+            .set_toast(format!("Chaty Default accent: {}", accent.label()), false);
+    }
+
+    pub fn apply_theme_selection(&mut self, id: &str, name: &str) {
+        self.state.config.theme = id.to_string();
+        let _ = self.state.config.save(&self.paths.config_file);
+        if ThemeManager::is_default_theme(id) {
+            let sel = AmoledAccent::ALL
+                .iter()
+                .position(|a| *a == self.state.config.appearance.amoled_accent)
+                .unwrap_or(0);
+            self.state.modal = Some(Modal::AccentSelector { selected: sel });
+            self.state
+                .set_toast("Chaty Default selected — choose an accent", false);
+        } else {
+            self.state.set_toast(format!("Theme: {name}"), false);
+        }
+    }
+
+    async fn resolve_approval_modal(&mut self, req: PendingApproval, choice: ApprovalChoice) {
+        if let Some(client) = &self.codex {
+            let _ = client
+                .respond_approval(req.rpc_id.clone(), &req.kind, choice)
+                .await;
+        }
+        if choice == ApprovalChoice::AcceptForSession {
+            match &req.kind {
+                ApprovalKind::CommandExecution { .. } => {
+                    self.state
+                        .workspace
+                        .grant_for_session(WorkspaceAction::ExecuteCommand);
+                }
+                ApprovalKind::FileChange { .. } => {
+                    self.state
+                        .workspace
+                        .grant_for_session(WorkspaceAction::ModifyFile);
+                }
+                ApprovalKind::Permissions { .. } => {
+                    self.state
+                        .workspace
+                        .grant_for_session(WorkspaceAction::ExternalPath);
+                }
+                ApprovalKind::McpElicitation { .. } | ApprovalKind::UserInput { .. } => {
+                    self.state
+                        .workspace
+                        .grant_for_session(WorkspaceAction::McpTool);
+                }
+            }
+        }
+        let (srv, tool, summary) = match &req.kind {
+            ApprovalKind::McpElicitation {
+                server_name,
+                message,
+                ..
+            } => (server_name.as_str(), "elicitation", message.as_str()),
+            ApprovalKind::CommandExecution { command, .. } => (
+                "runtime",
+                "commandExecution",
+                command.as_deref().unwrap_or("command"),
+            ),
+            ApprovalKind::FileChange { reason, .. } => (
+                "runtime",
+                "fileChange",
+                reason.as_deref().unwrap_or("file change"),
+            ),
+            _ => ("runtime", "permission", "approval"),
+        };
+        let dec_str = match choice {
+            ApprovalChoice::AcceptOnce => "approved",
+            ApprovalChoice::AcceptForSession => "approved_session",
+            ApprovalChoice::Decline => "denied",
+        };
+        let _ = self.storage.record_mcp_audit(srv, tool, dec_str, summary);
     }
 
     pub async fn handle_key(&mut self, key: KeyEvent) {
@@ -1447,6 +1708,11 @@ impl AppRuntime {
                 }
                 KeyCode::Char('l') => {
                     self.state.composer.clear();
+                    self.state.slash_dismissed = false;
+                    return;
+                }
+                KeyCode::Char('x') => {
+                    self.cancel_active_operation().await;
                     return;
                 }
                 KeyCode::Char('C') | KeyCode::Char('c') if shift => {
@@ -1463,13 +1729,13 @@ impl AppRuntime {
         }
 
         if key.code == KeyCode::Esc {
-            if let Some(turn_id) = self.state.streaming_turn_id.clone() {
-                if let (Some(client), Some(conv)) =
-                    (self.codex.as_ref(), self.state.active_conversation.as_ref())
-                {
-                    let _ = client.turn_interrupt(&conv.id, &turn_id).await;
-                    self.state.set_toast("Interrupting response...", false);
-                }
+            if self.state.focus == MainFocus::Composer
+                && self.state.composer.is_slash_mode()
+                && !self.state.slash_dismissed
+            {
+                self.state.slash_dismissed = true;
+            } else if self.state.activity.is_active() || self.state.streaming_turn_id.is_some() {
+                self.cancel_active_operation().await;
             } else if self.state.focus != MainFocus::Composer {
                 self.state.focus = MainFocus::Composer;
             }
@@ -1513,19 +1779,69 @@ impl AppRuntime {
 
         match self.state.focus {
             MainFocus::Composer => {
+                let slash_active =
+                    self.state.composer.is_slash_mode() && !self.state.slash_dismissed;
+                if slash_active {
+                    let q = format!("/{}", self.state.composer.slash_query());
+                    let matches = filter_slash_commands(&q);
+                    match key.code {
+                        KeyCode::Up if !matches.is_empty() => {
+                            self.state.slash_selected = self.state.slash_selected.saturating_sub(1);
+                            return;
+                        }
+                        KeyCode::Down if !matches.is_empty() => {
+                            if self.state.slash_selected + 1 < matches.len() {
+                                self.state.slash_selected += 1;
+                            }
+                            return;
+                        }
+                        KeyCode::Tab if !matches.is_empty() => {
+                            let idx = self.state.slash_selected.min(matches.len() - 1);
+                            self.state.composer.set_text(matches[idx].name);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
                 if key.code == KeyCode::Enter {
                     if key.modifiers.contains(KeyModifiers::SHIFT)
                         || key.modifiers.contains(KeyModifiers::ALT)
                     {
                         self.state.composer.insert_newline();
                     } else if let Some(text) = self.state.composer.submit() {
-                        self.send_user_message(text).await;
+                        if text.trim_start().starts_with('/') {
+                            let trimmed = text.trim();
+                            let mut cmd_to_run = trimmed.to_string();
+                            if !trimmed.contains(' ') && !self.state.slash_dismissed {
+                                let matches = filter_slash_commands(trimmed);
+                                if !matches.is_empty() && !matches.iter().any(|c| c.name == trimmed)
+                                {
+                                    let idx = self.state.slash_selected.min(matches.len() - 1);
+                                    cmd_to_run = matches[idx].name.to_string();
+                                }
+                            }
+                            self.state.slash_dismissed = false;
+                            self.state.slash_selected = 0;
+                            self.execute_slash_command(&cmd_to_run).await;
+                        } else {
+                            self.state.slash_dismissed = false;
+                            self.send_user_message(text).await;
+                        }
                     }
                     return;
                 }
                 match key.code {
-                    KeyCode::Char(c) if !ctrl => self.state.composer.insert_char(c),
-                    KeyCode::Backspace => self.state.composer.backspace(),
+                    KeyCode::Char(c) if !ctrl => {
+                        self.state.composer.insert_char(c);
+                        self.state.slash_dismissed = false;
+                        self.state.slash_selected = 0;
+                    }
+                    KeyCode::Backspace => {
+                        self.state.composer.backspace();
+                        self.state.slash_dismissed = false;
+                        self.state.slash_selected = 0;
+                    }
                     KeyCode::Delete => self.state.composer.delete(),
                     KeyCode::Left => self.state.composer.move_left(),
                     KeyCode::Right => self.state.composer.move_right(),
@@ -1861,26 +2177,44 @@ impl AppRuntime {
             KeyCode::Down | KeyCode::Char('j') => {
                 self.state.settings_category = all[(idx + 1).min(all.len() - 1)];
             }
-            KeyCode::Char('1')
-                if self.state.settings_category == SettingsCategory::AccountAndQuota =>
-            {
+            KeyCode::Char('1') if self.state.settings_category == SettingsCategory::Accounts => {
                 self.execute_settings_toggle(SettingsToggle::SignInBrowser)
                     .await;
             }
-            KeyCode::Char('2')
-                if self.state.settings_category == SettingsCategory::AccountAndQuota =>
-            {
+            KeyCode::Char('2') if self.state.settings_category == SettingsCategory::Accounts => {
                 self.execute_settings_toggle(SettingsToggle::SignInDevice)
                     .await;
             }
-            KeyCode::Char('l')
-                if self.state.settings_category == SettingsCategory::AccountAndQuota =>
+            KeyCode::Char('a') if self.state.settings_category == SettingsCategory::Accounts => {
+                self.execute_settings_toggle(SettingsToggle::AddAccount)
+                    .await;
+            }
+            KeyCode::Char('s') | KeyCode::Enter
+                if self.state.settings_category == SettingsCategory::Accounts =>
             {
+                self.execute_settings_toggle(SettingsToggle::SwitchSelectedAccount)
+                    .await;
+            }
+            KeyCode::Char('r') if self.state.settings_category == SettingsCategory::Accounts => {
+                self.execute_settings_toggle(SettingsToggle::RenameSelectedAccount)
+                    .await;
+            }
+            KeyCode::Char('x') if self.state.settings_category == SettingsCategory::Accounts => {
+                self.execute_settings_toggle(SettingsToggle::RemoveSelectedAccount)
+                    .await;
+            }
+            KeyCode::Char('l') if self.state.settings_category == SettingsCategory::Accounts => {
                 self.logout().await;
             }
-            KeyCode::Char('r')
-                if self.state.settings_category == SettingsCategory::AccountAndQuota =>
-            {
+            KeyCode::Left if self.state.settings_category == SettingsCategory::Accounts => {
+                self.state.accounts_selected = self.state.accounts_selected.saturating_sub(1);
+            }
+            KeyCode::Right if self.state.settings_category == SettingsCategory::Accounts => {
+                if self.state.accounts_selected + 1 < self.state.accounts.len() {
+                    self.state.accounts_selected += 1;
+                }
+            }
+            KeyCode::Char('r') if self.state.settings_category == SettingsCategory::Quota => {
                 self.refresh_quota_now().await;
             }
             KeyCode::Char('i') if self.state.settings_category == SettingsCategory::General => {
@@ -1891,16 +2225,28 @@ impl AppRuntime {
                 self.execute_settings_toggle(SettingsToggle::ToggleAutoNaming)
                     .await;
             }
-            KeyCode::Char('1') if self.state.settings_category == SettingsCategory::Appearance => {
+            KeyCode::Char('1')
+                if self.state.settings_category == SettingsCategory::Appearance
+                    && ThemeManager::is_default_theme(&self.state.config.theme) =>
+            {
                 self.set_amoled_accent(AmoledAccent::Blue);
             }
-            KeyCode::Char('2') if self.state.settings_category == SettingsCategory::Appearance => {
+            KeyCode::Char('2')
+                if self.state.settings_category == SettingsCategory::Appearance
+                    && ThemeManager::is_default_theme(&self.state.config.theme) =>
+            {
                 self.set_amoled_accent(AmoledAccent::Orange);
             }
-            KeyCode::Char('3') if self.state.settings_category == SettingsCategory::Appearance => {
+            KeyCode::Char('3')
+                if self.state.settings_category == SettingsCategory::Appearance
+                    && ThemeManager::is_default_theme(&self.state.config.theme) =>
+            {
                 self.set_amoled_accent(AmoledAccent::Pink);
             }
-            KeyCode::Char('4') if self.state.settings_category == SettingsCategory::Appearance => {
+            KeyCode::Char('4')
+                if self.state.settings_category == SettingsCategory::Appearance
+                    && ThemeManager::is_default_theme(&self.state.config.theme) =>
+            {
                 self.set_amoled_accent(AmoledAccent::Green);
             }
             KeyCode::Char('b') if self.state.settings_category == SettingsCategory::Appearance => {
@@ -1911,7 +2257,12 @@ impl AppRuntime {
                 self.execute_settings_toggle(SettingsToggle::ToggleAnimations)
                     .await;
             }
-            KeyCode::Char('m') if self.state.settings_category == SettingsCategory::Appearance => {
+            KeyCode::Char('m')
+                if matches!(
+                    self.state.settings_category,
+                    SettingsCategory::Appearance | SettingsCategory::KeyboardAndMouse
+                ) =>
+            {
                 self.execute_settings_toggle(SettingsToggle::ToggleMouse)
                     .await;
             }
@@ -2020,7 +2371,7 @@ impl AppRuntime {
                 SettingsCategory::Appearance => {
                     self.state.modal = Some(Modal::ThemeSelector { selected: 0 });
                 }
-                SettingsCategory::Integrations => {
+                SettingsCategory::Mcp => {
                     self.state.screen = Screen::Integrations;
                 }
                 SettingsCategory::Workspace => {
@@ -2117,12 +2468,33 @@ impl AppRuntime {
                 }
                 KeyCode::Enter => {
                     if let Some((id, name)) = self.state.available_themes.get(selected).cloned() {
-                        self.state.config.theme = id;
-                        let _ = self.state.config.save(&self.paths.config_file);
-                        self.state.set_toast(format!("Theme: {name}"), false);
+                        self.apply_theme_selection(&id, &name);
                     }
                 }
                 _ => self.state.modal = Some(Modal::ThemeSelector { selected }),
+            },
+            Modal::AccentSelector { mut selected } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up | KeyCode::Left => {
+                    selected = selected.saturating_sub(1);
+                    self.state.modal = Some(Modal::AccentSelector { selected });
+                }
+                KeyCode::Down | KeyCode::Right => {
+                    if selected + 1 < AmoledAccent::ALL.len() {
+                        selected += 1;
+                    }
+                    self.state.modal = Some(Modal::AccentSelector { selected });
+                }
+                KeyCode::Char('1') => self.set_amoled_accent(AmoledAccent::Blue),
+                KeyCode::Char('2') => self.set_amoled_accent(AmoledAccent::Orange),
+                KeyCode::Char('3') => self.set_amoled_accent(AmoledAccent::Pink),
+                KeyCode::Char('4') => self.set_amoled_accent(AmoledAccent::Green),
+                KeyCode::Enter => {
+                    if let Some(&acc) = AmoledAccent::ALL.get(selected) {
+                        self.set_amoled_accent(acc);
+                    }
+                }
+                _ => self.state.modal = Some(Modal::AccentSelector { selected }),
             },
             Modal::Search {
                 mut query,
@@ -2311,49 +2683,40 @@ impl AppRuntime {
                     });
                 }
             },
-            Modal::Approval(req) => {
+            Modal::Approval { req, mut selected } => {
                 let decision = match key.code {
+                    KeyCode::Up | KeyCode::Left | KeyCode::Char('k') => {
+                        selected = selected.saturating_sub(1);
+                        self.state.modal = Some(Modal::Approval { req, selected });
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Right | KeyCode::Char('j') => {
+                        if selected < 3 {
+                            selected += 1;
+                        }
+                        self.state.modal = Some(Modal::Approval { req, selected });
+                        return;
+                    }
+                    KeyCode::Enter => match selected {
+                        0 => Some(ApprovalChoice::AcceptOnce),
+                        1 => Some(ApprovalChoice::AcceptForSession),
+                        _ => Some(ApprovalChoice::Decline),
+                    },
                     KeyCode::Char('y') | KeyCode::Char('Y') => Some(ApprovalChoice::AcceptOnce),
                     KeyCode::Char('s') | KeyCode::Char('S') => {
                         Some(ApprovalChoice::AcceptForSession)
                     }
-                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                        Some(ApprovalChoice::Decline)
-                    }
+                    KeyCode::Char('n')
+                    | KeyCode::Char('N')
+                    | KeyCode::Char('c')
+                    | KeyCode::Char('C')
+                    | KeyCode::Esc => Some(ApprovalChoice::Decline),
                     _ => None,
                 };
                 if let Some(choice) = decision {
-                    if let Some(client) = &self.codex {
-                        let _ = client
-                            .respond_approval(req.rpc_id.clone(), &req.kind, choice)
-                            .await;
-                    }
-                    let (srv, tool, summary) = match &req.kind {
-                        ApprovalKind::McpElicitation {
-                            server_name,
-                            message,
-                            ..
-                        } => (server_name.as_str(), "elicitation", message.as_str()),
-                        ApprovalKind::CommandExecution { command, .. } => (
-                            "runtime",
-                            "commandExecution",
-                            command.as_deref().unwrap_or("command"),
-                        ),
-                        ApprovalKind::FileChange { reason, .. } => (
-                            "runtime",
-                            "fileChange",
-                            reason.as_deref().unwrap_or("file change"),
-                        ),
-                        _ => ("runtime", "permission", "approval"),
-                    };
-                    let dec_str = match choice {
-                        ApprovalChoice::AcceptOnce => "approved",
-                        ApprovalChoice::AcceptForSession => "approved_session",
-                        ApprovalChoice::Decline => "denied",
-                    };
-                    let _ = self.storage.record_mcp_audit(srv, tool, dec_str, summary);
+                    self.resolve_approval_modal(req, choice).await;
                 } else {
-                    self.state.modal = Some(Modal::Approval(req));
+                    self.state.modal = Some(Modal::Approval { req, selected });
                 }
             }
             Modal::AddMcpServer {
@@ -2794,6 +3157,135 @@ impl AppRuntime {
                     });
                 }
             },
+            Modal::ConfirmDeleteConversation {
+                conv_id,
+                title,
+                mut selected,
+            } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Left | KeyCode::Up | KeyCode::Char('h') => {
+                    selected = 0;
+                    self.state.modal = Some(Modal::ConfirmDeleteConversation {
+                        conv_id,
+                        title,
+                        selected,
+                    });
+                }
+                KeyCode::Right | KeyCode::Down | KeyCode::Char('l') | KeyCode::Tab => {
+                    selected = 1;
+                    self.state.modal = Some(Modal::ConfirmDeleteConversation {
+                        conv_id,
+                        title,
+                        selected,
+                    });
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.delete_conversation_confirmed(&conv_id).await;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {}
+                KeyCode::Enter => {
+                    if selected == 0 {
+                        self.delete_conversation_confirmed(&conv_id).await;
+                    }
+                }
+                _ => {
+                    self.state.modal = Some(Modal::ConfirmDeleteConversation {
+                        conv_id,
+                        title,
+                        selected,
+                    });
+                }
+            },
+            Modal::TodoInspector { mut selected } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Up | KeyCode::Char('k') => {
+                    selected = selected.saturating_sub(1);
+                    self.state.todo_selected = selected;
+                    self.state.modal = Some(Modal::TodoInspector { selected });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if selected + 1 < self.state.todos.len() {
+                        selected += 1;
+                    }
+                    self.state.todo_selected = selected;
+                    self.state.modal = Some(Modal::TodoInspector { selected });
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.toggle_todo_at(selected);
+                    self.state.modal = Some(Modal::TodoInspector { selected });
+                }
+                _ => {
+                    self.state.modal = Some(Modal::TodoInspector { selected });
+                }
+            },
+            Modal::AddAccount {
+                mut label_input, ..
+            } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let clean = label_input.trim().to_string();
+                    if clean.is_empty() {
+                        self.state.modal = Some(Modal::AddAccount {
+                            label_input,
+                            error: Some("Account label cannot be empty.".into()),
+                        });
+                    } else {
+                        self.create_new_account(&clean).await;
+                    }
+                }
+                KeyCode::Backspace => {
+                    label_input.pop();
+                    self.state.modal = Some(Modal::AddAccount {
+                        label_input,
+                        error: None,
+                    });
+                }
+                KeyCode::Char(c) => {
+                    label_input.push(c);
+                    self.state.modal = Some(Modal::AddAccount {
+                        label_input,
+                        error: None,
+                    });
+                }
+                _ => {
+                    self.state.modal = Some(Modal::AddAccount {
+                        label_input,
+                        error: None,
+                    });
+                }
+            },
+            Modal::RenameAccount {
+                account_id,
+                mut label_input,
+            } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let clean = label_input.trim().to_string();
+                    if !clean.is_empty() {
+                        self.rename_account(&account_id, &clean);
+                    }
+                }
+                KeyCode::Backspace => {
+                    label_input.pop();
+                    self.state.modal = Some(Modal::RenameAccount {
+                        account_id,
+                        label_input,
+                    });
+                }
+                KeyCode::Char(c) => {
+                    label_input.push(c);
+                    self.state.modal = Some(Modal::RenameAccount {
+                        account_id,
+                        label_input,
+                    });
+                }
+                _ => {
+                    self.state.modal = Some(Modal::RenameAccount {
+                        account_id,
+                        label_input,
+                    });
+                }
+            },
         }
     }
 
@@ -2967,9 +3459,14 @@ impl AppRuntime {
     async fn new_chat(&mut self) {
         self.state.active_conversation = None;
         self.state.messages.clear();
+        self.state.todos.clear();
+        self.state.todo_selected = 0;
         self.state.streaming_buffer.clear();
         self.state.streaming_reasoning.clear();
+        self.state.active_command_output.clear();
         self.state.streaming_turn_id = None;
+        self.state.activity = AgentActivityState::Idle;
+        self.state.cancelling = false;
         self.state.anim.ops.generating_response = false;
         self.state.anim.ops.sending_message = false;
         self.state.anim.ops.compacting_context = false;
@@ -2987,6 +3484,10 @@ impl AppRuntime {
         let source = conv.source;
         self.state.active_conversation = Some(conv);
         self.state.messages = self.storage.get_messages(&id).unwrap_or_default();
+        self.state.todos = self.storage.list_todos(&id).unwrap_or_default();
+        self.state.todo_selected = 0;
+        self.state.activity = AgentActivityState::Idle;
+        self.state.cancelling = false;
         self.state.focused_message_idx = None;
         self.state.focused_code_block_idx = None;
         self.state.chat_scroll_from_bottom = 0;
@@ -3088,6 +3589,9 @@ impl AppRuntime {
         };
 
         self.state.anim.ops.sending_message = true;
+        self.state.activity = AgentActivityState::Thinking;
+        self.state.cancelling = false;
+        self.state.active_command_output.clear();
 
         let cwd = self.state.workspace.root.to_string_lossy().to_string();
         let intent = classify_turn_intent(&text, &self.state.config.workspace);
@@ -3165,7 +3669,7 @@ impl AppRuntime {
             role: MessageRole::User,
             content: text.clone(),
             raw_markdown: text.clone(),
-            model: self.state.selected_model.clone(),
+            model: None,
             tool_name: None,
             tool_server: None,
             tool_status: None,
@@ -3185,6 +3689,7 @@ impl AppRuntime {
             Ok(turn_id) => {
                 self.state.anim.ops.sending_message = false;
                 self.state.anim.ops.generating_response = true;
+                self.state.activity = AgentActivityState::Thinking;
                 let _ = self.storage.upsert_message(&user_msg, &conv.title);
                 self.state.messages.push(user_msg);
                 self.state.refresh_context_estimate();
@@ -3196,6 +3701,7 @@ impl AppRuntime {
             Err(e) => {
                 self.state.anim.ops.sending_message = false;
                 self.state.anim.ops.generating_response = false;
+                self.state.activity = AgentActivityState::Failed;
                 self.state.composer.set_text(&text);
                 if matches!(e, ChatyError::AuthExpired(_)) {
                     self.state
@@ -3309,6 +3815,8 @@ impl AppRuntime {
                     self.state.streaming_turn_id = Some(turn_id);
                     self.state.anim.ops.sending_message = false;
                     self.state.anim.ops.generating_response = true;
+                    self.state.cancelling = false;
+                    self.state.activity = AgentActivityState::Thinking;
                 }
             }
             CodexEvent::AgentMessageDelta {
@@ -3318,6 +3826,12 @@ impl AppRuntime {
                     buf.push_str(&delta);
                 } else {
                     self.state.streaming_buffer.push_str(&delta);
+                    if matches!(
+                        self.state.activity,
+                        AgentActivityState::Idle | AgentActivityState::Completed
+                    ) {
+                        self.state.activity = AgentActivityState::Thinking;
+                    }
                 }
             }
             CodexEvent::ReasoningDelta {
@@ -3325,16 +3839,49 @@ impl AppRuntime {
             } => {
                 if !self.pending_title_threads.contains_key(&thread_id) {
                     self.state.streaming_reasoning.push_str(&delta);
+                    self.state.activity = AgentActivityState::Thinking;
                 }
             }
             CodexEvent::ItemStarted { item, .. } => {
                 let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                self.state.activity = classify_item_activity(&item);
                 if kind == "mcpToolCall" {
                     self.state.anim.ops.mcp_tool_running = true;
                     let srv = item.get("server").and_then(|v| v.as_str()).unwrap_or("mcp");
                     let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
                     self.state
                         .set_toast(format!("Running MCP tool {srv}.{tool}..."), false);
+                }
+            }
+            CodexEvent::CommandOutputDelta { delta, .. } => {
+                self.state.activity = AgentActivityState::WaitingForShellOutput;
+                self.state.active_command_output.push_str(&delta);
+                if self.state.active_command_output.len() > 4000 {
+                    let keep_from = self.state.active_command_output.len() - 4000;
+                    if let Some(pos) = self.state.active_command_output[keep_from..].find('\n') {
+                        self.state
+                            .active_command_output
+                            .drain(..keep_from + pos + 1);
+                    } else {
+                        self.state.active_command_output.drain(..keep_from);
+                    }
+                }
+            }
+            CodexEvent::FileChangeDelta { .. } => {
+                self.state.activity = AgentActivityState::WritingFiles;
+            }
+            CodexEvent::TurnPlanUpdated {
+                thread_id, steps, ..
+            } => {
+                self.state.activity = AgentActivityState::Planning;
+                if let Ok(todos) = self.storage.replace_todos_from_plan(&thread_id, &steps)
+                    && self
+                        .state
+                        .active_conversation
+                        .as_ref()
+                        .is_some_and(|c| c.id == thread_id)
+                {
+                    self.state.todos = todos;
                 }
             }
             CodexEvent::McpToolProgress { message, .. } => {
@@ -3346,7 +3893,7 @@ impl AppRuntime {
                 thread_id, item, ..
             } => {
                 let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if kind == "mcpToolCall" {
+                if matches!(kind, "mcpToolCall" | "commandExecution" | "fileChange") {
                     self.state.anim.ops.mcp_tool_running = false;
                     let seq = self.state.messages.len() as i64;
                     if let Some(msg) =
@@ -3384,6 +3931,7 @@ impl AppRuntime {
                 let text = std::mem::take(&mut self.state.streaming_buffer);
                 self.state.streaming_reasoning.clear();
                 self.state.streaming_turn_id = None;
+                self.state.cancelling = false;
                 self.state.anim.ops.generating_response = false;
                 self.state.anim.ops.sending_message = false;
                 self.state.anim.ops.mcp_tool_running = false;
@@ -3417,32 +3965,37 @@ impl AppRuntime {
                     }
                 }
 
-                if status == "failed"
-                    && let Some(msg) = error_message
-                {
-                    let code_str = error_code.unwrap_or_default();
-                    if code_str.contains("usageLimitExceeded")
-                        || code_str.contains("rateLimitExceeded")
-                        || msg.to_lowercase().contains("usage limit")
-                    {
-                        self.state.usage_limit_notice = Some(UsageLimitNotice {
-                            model: self.state.effective_model_display(),
-                            message: msg,
-                            reset_at: self
-                                .state
-                                .rate_limits
-                                .as_ref()
-                                .and_then(|r| r.primary.as_ref())
-                                .and_then(|p| p.resets_at),
-                            rate_limit_type: Some(code_str),
-                        });
-                    } else if code_str.contains("unauthorized") {
-                        self.state
-                            .set_auth(AuthFlowState::AuthenticationExpired(msg));
-                    } else {
-                        self.state.set_toast(msg, true);
+                if status == "interrupted" {
+                    self.state.activity = AgentActivityState::Cancelled;
+                    self.state.set_toast("Operation cancelled.", false);
+                } else if status == "failed" {
+                    self.state.activity = AgentActivityState::Failed;
+                    if let Some(msg) = error_message {
+                        let code_str = error_code.unwrap_or_default();
+                        if code_str.contains("usageLimitExceeded")
+                            || code_str.contains("rateLimitExceeded")
+                            || msg.to_lowercase().contains("usage limit")
+                        {
+                            self.state.usage_limit_notice = Some(UsageLimitNotice {
+                                model: self.state.effective_model_display(),
+                                message: msg,
+                                reset_at: self
+                                    .state
+                                    .rate_limits
+                                    .as_ref()
+                                    .and_then(|r| r.primary.as_ref())
+                                    .and_then(|p| p.resets_at),
+                                rate_limit_type: Some(code_str),
+                            });
+                        } else if code_str.contains("unauthorized") {
+                            self.state
+                                .set_auth(AuthFlowState::AuthenticationExpired(msg));
+                        } else {
+                            self.state.set_toast(msg, true);
+                        }
                     }
                 } else {
+                    self.state.activity = AgentActivityState::Completed;
                     self.spawn_refresh_quota();
                     if self
                         .state
@@ -3496,6 +4049,9 @@ impl AppRuntime {
             }
             CodexEvent::ContextCompacted { thread_id, .. } => {
                 self.state.anim.ops.compacting_context = false;
+                if self.state.activity == AgentActivityState::CompressingContext {
+                    self.state.activity = AgentActivityState::Completed;
+                }
                 if self
                     .state
                     .active_conversation
@@ -3646,7 +4202,12 @@ impl AppRuntime {
                         );
                     }
                     AuthzDecision::RequireApproval { .. } => {
-                        self.state.modal = Some(Modal::Approval(req));
+                        let default_sel = approval_default_selected(&req, &self.state.workspace);
+                        self.state.activity = AgentActivityState::WaitingForApproval;
+                        self.state.modal = Some(Modal::Approval {
+                            req,
+                            selected: default_sel,
+                        });
                     }
                 }
             }
@@ -3836,7 +4397,14 @@ impl AppRuntime {
                 self.state.usage_limit_notice = None;
             }
         }
-        self.state.rate_limits = rl;
+        self.state.rate_limits = rl.clone();
+        let active_id = self.state.active_account_id.clone();
+        let _ = self
+            .storage
+            .sync_active_account_state(&active_id, &self.state.auth, rl.as_ref());
+        if let Ok(accs) = self.storage.list_accounts() {
+            self.state.accounts = accs;
+        }
     }
 
     async fn refresh_quota_now(&mut self) {
@@ -4033,6 +4601,442 @@ impl AppRuntime {
             active.auto_named = true;
         }
         self.reload_conversations_from_db();
+    }
+
+    /// Cancel any active turn, approval request, or login flow cleanly.
+    pub async fn cancel_active_operation(&mut self) {
+        if let Some(turn_id) = self.state.streaming_turn_id.clone() {
+            if let (Some(client), Some(conv)) =
+                (self.codex.as_ref(), self.state.active_conversation.as_ref())
+            {
+                self.state.cancelling = true;
+                match client.turn_interrupt(&conv.id, &turn_id).await {
+                    Ok(()) => {
+                        self.state
+                            .set_toast("Cancelling active operation...", false);
+                    }
+                    Err(e) => {
+                        self.state.cancelling = false;
+                        self.state
+                            .set_toast(format!("Failed to interrupt turn: {e}"), true);
+                    }
+                }
+            }
+            return;
+        }
+        if matches!(self.state.modal, Some(Modal::Approval { .. })) {
+            if let Some(Modal::Approval { req, .. }) = self.state.modal.take() {
+                self.resolve_approval_modal(req, ApprovalChoice::Decline)
+                    .await;
+                self.state.activity = AgentActivityState::Cancelled;
+            }
+            return;
+        }
+        if self.state.auth.is_in_progress() {
+            self.cancel_active_login();
+            return;
+        }
+        if self.state.activity.is_active() {
+            self.state.activity = AgentActivityState::Cancelled;
+            self.state.anim.ops.clear_all();
+            self.state.set_toast("Operation cancelled.", false);
+        } else {
+            self.state
+                .set_toast("No active operation to cancel.", false);
+        }
+    }
+
+    pub async fn send_or_slash(&mut self, text: String) {
+        self.state.slash_dismissed = false;
+        self.state.slash_selected = 0;
+        if text.trim_start().starts_with('/') {
+            self.execute_slash_command(text.trim()).await;
+        } else {
+            self.send_user_message(text).await;
+        }
+    }
+
+    pub async fn execute_slash_command(&mut self, raw: &str) {
+        match resolve_slash_command(raw) {
+            SlashCommandLookup::NotSlash => {}
+            SlashCommandLookup::Unknown(cmd) => {
+                self.state.set_toast(
+                    format!("Unknown command '{cmd}'. Type /help to list available commands."),
+                    true,
+                );
+            }
+            SlashCommandLookup::Matched { cmd, arg } => match cmd.action {
+                SlashCommandAction::NewChat => self.new_chat().await,
+                SlashCommandAction::Sessions => {
+                    self.state.sidebar_visible = true;
+                    self.state.focus = MainFocus::Sidebar;
+                    self.state.set_toast("Sidebar sessions focused", false);
+                }
+                SlashCommandAction::SwitchConversation => {
+                    if arg.is_empty() {
+                        self.state.modal = Some(Modal::Search {
+                            query: String::new(),
+                            hits: Vec::new(),
+                            selected: 0,
+                        });
+                    } else if let Some(found) = self
+                        .state
+                        .conversations
+                        .iter()
+                        .find(|c| {
+                            c.id == arg || c.title.to_lowercase().contains(&arg.to_lowercase())
+                        })
+                        .cloned()
+                    {
+                        self.open_conversation(found).await;
+                    } else {
+                        self.state.modal = Some(Modal::Search {
+                            query: arg,
+                            hits: Vec::new(),
+                            selected: 0,
+                        });
+                    }
+                }
+                SlashCommandAction::RenameConversation => {
+                    if let Some(conv) = self.state.active_conversation.clone() {
+                        if arg.is_empty() {
+                            self.state.modal = Some(Modal::RenameConversation {
+                                conv_id: conv.id,
+                                title_input: conv.title,
+                            });
+                        } else {
+                            let _ = self
+                                .storage
+                                .rename_conversation_with_flags(&conv.id, &arg, true, true);
+                            if let Some(client) = &self.codex {
+                                let _ = client.thread_name_set(&conv.id, &arg).await;
+                            }
+                            if let Some(active) = &mut self.state.active_conversation {
+                                active.title = arg.clone();
+                                active.title_manual = true;
+                            }
+                            self.reload_conversations_from_db();
+                            self.state.set_toast(format!("Renamed to '{arg}'"), false);
+                        }
+                    } else {
+                        self.state
+                            .set_toast("Open a conversation before renaming.", true);
+                    }
+                }
+                SlashCommandAction::DeleteConversation => {
+                    if let Some(conv) = self.state.active_conversation.clone() {
+                        self.state.modal = Some(Modal::ConfirmDeleteConversation {
+                            conv_id: conv.id,
+                            title: conv.title,
+                            selected: 1, // Default to Cancel for destructive action
+                        });
+                    } else {
+                        self.state
+                            .set_toast("No active conversation to delete.", true);
+                    }
+                }
+                SlashCommandAction::ArchiveConversation => {
+                    if let Some(conv) = self.state.active_conversation.clone() {
+                        let next = !conv.archived;
+                        let _ = self.storage.set_archived(&conv.id, next);
+                        if conv.source == ConversationSource::Native
+                            && let Some(client) = &self.codex
+                        {
+                            let _ = if next {
+                                client.thread_archive(&conv.id).await
+                            } else {
+                                client.thread_unarchive(&conv.id).await
+                            };
+                        }
+                        self.reload_conversations_from_db();
+                        self.state.set_toast(
+                            if next {
+                                "Conversation archived"
+                            } else {
+                                "Conversation unarchived"
+                            },
+                            false,
+                        );
+                    } else {
+                        self.state
+                            .set_toast("No active conversation to archive.", true);
+                    }
+                }
+                SlashCommandAction::Settings => {
+                    self.state.screen = Screen::Settings;
+                }
+                SlashCommandAction::Models => {
+                    self.state.modal = Some(Modal::ModelSelector { selected: 0 });
+                }
+                SlashCommandAction::Accounts => {
+                    self.state.settings_category = SettingsCategory::Accounts;
+                    self.state.screen = Screen::Settings;
+                }
+                SlashCommandAction::Quota => {
+                    self.refresh_quota_now().await;
+                    self.state.settings_category = SettingsCategory::Quota;
+                    self.state.screen = Screen::Settings;
+                }
+                SlashCommandAction::Workspace => {
+                    self.state.settings_category = SettingsCategory::Workspace;
+                    self.state.screen = Screen::Settings;
+                }
+                SlashCommandAction::Context => {
+                    self.state.settings_category = SettingsCategory::Context;
+                    self.state.screen = Screen::Settings;
+                }
+                SlashCommandAction::Compact => {
+                    if let (Some(client), Some(conv)) =
+                        (self.codex.as_ref(), self.state.active_conversation.as_ref())
+                    {
+                        self.state.activity = AgentActivityState::CompressingContext;
+                        self.state.anim.ops.compacting_context = true;
+                        match client.thread_compact_start(&conv.id).await {
+                            Ok(()) => self
+                                .state
+                                .set_toast("Requested Codex context compaction...", false),
+                            Err(e) => {
+                                self.state.anim.ops.compacting_context = false;
+                                self.state.activity = AgentActivityState::Failed;
+                                self.state.set_toast(e.to_string(), true);
+                            }
+                        }
+                    } else {
+                        self.state
+                            .set_toast("Start a native conversation before compacting.", true);
+                    }
+                }
+                SlashCommandAction::DcpOpen => {
+                    self.state.settings_category = SettingsCategory::Dcp;
+                    self.state.screen = Screen::Settings;
+                }
+                SlashCommandAction::DcpRun => {
+                    self.run_dcp_compaction(true).await;
+                }
+                SlashCommandAction::Todo => {
+                    if !arg.is_empty()
+                        && let Some(conv) = &self.state.active_conversation
+                    {
+                        let clean = arg.strip_prefix("add ").unwrap_or(&arg).trim();
+                        if !clean.is_empty() {
+                            let now_ts = Utc::now().timestamp();
+                            let item = crate::domain::TodoItem {
+                                id: format!(
+                                    "todo-{}-{}",
+                                    Utc::now().timestamp_millis(),
+                                    self.state.todos.len()
+                                ),
+                                conversation_id: conv.id.clone(),
+                                position: self.state.todos.len() as i64,
+                                title: clean.to_string(),
+                                details: None,
+                                status: TodoStatus::Pending,
+                                verified: false,
+                                created_at: now_ts,
+                                updated_at: now_ts,
+                            };
+                            if self.storage.upsert_todo_item(&item).is_ok() {
+                                self.state.todos =
+                                    self.storage.list_todos(&conv.id).unwrap_or_default();
+                            }
+                        }
+                    }
+                    self.state.modal = Some(Modal::TodoInspector {
+                        selected: self.state.todo_selected,
+                    });
+                }
+                SlashCommandAction::Cancel => {
+                    self.cancel_active_operation().await;
+                }
+                SlashCommandAction::Help => {
+                    self.state.screen = Screen::Help;
+                }
+            },
+        }
+    }
+
+    fn toggle_todo_at(&mut self, idx: usize) {
+        let Some(item) = self.state.todos.get(idx).cloned() else {
+            return;
+        };
+        let next = match item.status {
+            TodoStatus::Pending => TodoStatus::InProgress,
+            TodoStatus::InProgress => TodoStatus::Completed,
+            TodoStatus::Completed => TodoStatus::Cancelled,
+            TodoStatus::Cancelled => TodoStatus::Pending,
+        };
+        let verified = next == TodoStatus::Completed;
+        match self.storage.set_todo_status(&item.id, next, verified) {
+            Ok(()) => {
+                self.state.todos = self
+                    .storage
+                    .list_todos(&item.conversation_id)
+                    .unwrap_or_default();
+                self.state
+                    .set_toast(format!("TODO '{}' → {}", item.title, next.label()), false);
+            }
+            Err(e) => self.state.set_toast(e.to_string(), true),
+        }
+    }
+
+    async fn switch_active_account(&mut self, account_id: &str) {
+        if self.state.active_account_id == account_id {
+            self.state
+                .set_toast("That account is already active.", false);
+            return;
+        }
+        if let Err(e) = self.storage.set_active_account(account_id) {
+            self.state.set_toast(e.to_string(), true);
+            return;
+        }
+
+        // Safely isolate session/thread state across accounts: never assume threads belong to the new account.
+        if let Some(old) = self.codex.take() {
+            old.shutdown().await;
+        }
+        self.codex_rx = None;
+        self.active_login_id = None;
+        self.pending_title_threads.clear();
+        self.state.active_conversation = None;
+        self.state.messages.clear();
+        self.state.todos.clear();
+        self.state.models.clear();
+        self.state.rate_limits = None;
+        self.state.usage_limit_notice = None;
+        self.state.streaming_turn_id = None;
+        self.state.streaming_buffer.clear();
+        self.state.activity = AgentActivityState::Idle;
+        self.state.active_account_id = account_id.to_string();
+        if let Ok(accs) = self.storage.list_accounts() {
+            self.state.accounts = accs;
+        }
+        self.state.set_auth(AuthFlowState::RefreshingSession);
+        self.state.screen = Screen::Welcome;
+        self.spawn_connect_runtime();
+        self.state.set_toast(
+            "Switched active account profile; verifying session...",
+            false,
+        );
+    }
+
+    async fn create_new_account(&mut self, label: &str) {
+        let slug: String = label
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let id = format!(
+            "acct-{}-{}",
+            if slug.is_empty() { "profile" } else { &slug },
+            Utc::now().timestamp_millis() % 100_000
+        );
+        let profile_dir = self.paths.data_dir.join("accounts").join(&id);
+        if let Err(e) = std::fs::create_dir_all(&profile_dir) {
+            self.state
+                .set_toast(format!("Failed creating account dir: {e}"), true);
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&profile_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let now_ts = Utc::now().timestamp();
+        let profile = crate::domain::AccountProfile {
+            id: id.clone(),
+            label: label.to_string(),
+            codex_home: profile_dir.to_string_lossy().to_string(),
+            email: None,
+            plan_type: None,
+            workspace_name: None,
+            auth_state: "Unauthenticated".into(),
+            rate_limits: None,
+            last_refreshed_at: None,
+            is_active: false,
+            created_at: now_ts,
+            updated_at: now_ts,
+        };
+        if let Err(e) = self.storage.upsert_account(&profile) {
+            self.state.set_toast(e.to_string(), true);
+            return;
+        }
+        self.switch_active_account(&id).await;
+    }
+
+    fn rename_account(&mut self, account_id: &str, new_label: &str) {
+        match self.storage.rename_account_label(account_id, new_label) {
+            Ok(()) => {
+                if let Ok(accs) = self.storage.list_accounts() {
+                    self.state.accounts = accs;
+                }
+                self.state
+                    .set_toast(format!("Renamed account to '{new_label}'"), false);
+            }
+            Err(e) => self.state.set_toast(e.to_string(), true),
+        }
+    }
+
+    fn remove_account(&mut self, account_id: &str) {
+        if account_id == "default" {
+            self.state
+                .set_toast("Default Codex account profile cannot be deleted.", true);
+            return;
+        }
+        let target_dir = self
+            .state
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| a.codex_home.clone());
+        match self.storage.remove_account(account_id) {
+            Ok(()) => {
+                if let Some(dir) = target_dir
+                    && !dir.is_empty()
+                {
+                    let p = PathBuf::from(dir);
+                    let accounts_root = self.paths.data_dir.join("accounts");
+                    if p.starts_with(&accounts_root) {
+                        let _ = std::fs::remove_dir_all(&p);
+                    }
+                }
+                if let Ok(accs) = self.storage.list_accounts() {
+                    self.state.accounts = accs;
+                }
+                self.state.set_toast("Removed account profile.", false);
+            }
+            Err(e) => self.state.set_toast(e.to_string(), true),
+        }
+    }
+
+    async fn delete_conversation_confirmed(&mut self, conv_id: &str) {
+        let is_native = self
+            .state
+            .conversations
+            .iter()
+            .find(|c| c.id == conv_id)
+            .is_some_and(|c| c.source == ConversationSource::Native);
+        if is_native && let Some(client) = &self.codex {
+            let _ = client.thread_delete(conv_id).await;
+        }
+        if let Err(e) = self.storage.delete_conversation(conv_id) {
+            self.state.set_toast(e.to_string(), true);
+            return;
+        }
+        if self
+            .state
+            .active_conversation
+            .as_ref()
+            .is_some_and(|c| c.id == conv_id)
+        {
+            self.state.active_conversation = None;
+            self.state.messages.clear();
+            self.state.todos.clear();
+        }
+        self.reload_conversations_from_db();
+        self.state.set_toast("Conversation deleted.", false);
     }
 
     fn import_zip_path(&mut self, path_str: &str) -> Result<(usize, usize)> {
