@@ -79,8 +79,8 @@ jobs:
             sha256sum "chaty-${TAG}-linux-x86_64.tar.gz" "chaty-${TAG}-linux-x86_64-bin" > SHA256SUMS.txt
           )
           awk -v ver="## [$VERSION]" '
-            $0 ~ "^" ver { flag=1; next }
-            flag && /^## \[/ { exit }
+            index($0, ver) == 1 { flag=1; next }
+            flag && /^## / { exit }
             flag { print }
           ' CHANGELOG.md > dist/RELEASE_NOTES.md
 
