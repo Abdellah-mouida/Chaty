@@ -16,4 +16,8 @@ Chaty uses the official OpenAI Codex App Server authentication lifecycle with on
 4. **API-Key Guard**:
    - Chaty strips `OPENAI_API_KEY` from the child App Server environment and blocks `apiKey` account mode to guarantee the user is never billed unexpected API charges.
 5. **Logout**:
-   - `chaty logout` or Settings → Account → Sign Out invokes `account/logout` without touching unrelated Codex configuration.
+   - `chaty logout` or Settings → Accounts → Sign Out invokes `account/logout` without touching unrelated Codex configuration.
+6. **Multi-Account Management (Isolated `CODEX_HOME` Profiles)**:
+   - Chaty allows registering multiple independent ChatGPT/Codex accounts in **Settings → Accounts** (or `/accounts`).
+   - Each additional profile uses its own `0700` directory under `~/.local/share/chaty/accounts/<id>/` passed via `CODEX_HOME` when spawning `codex app-server`. Chaty never scrapes cookies, reads passwords, or stores OAuth tokens in SQLite.
+   - Switching accounts is strictly manual: Chaty shuts down the previous runtime, clears active conversation/model/quota state to prevent cross-account thread leakage, and verifies the selected profile independently. Chaty never rotates accounts automatically to evade quotas or rate limits.
