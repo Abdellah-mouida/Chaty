@@ -178,6 +178,8 @@ fn sqlite_storage_fts_bookmarks_and_backup() {
         id: "thread-1".into(),
         source: ConversationSource::Native,
         title: "Linux Memory Guide".into(),
+        title_manual: false,
+        auto_named: false,
         model: Some("gpt-5".into()),
         provider: Some("openai".into()),
         archived: false,
