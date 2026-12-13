@@ -12,6 +12,8 @@ pub struct LoadingOperations {
     pub generating_response: bool,
     pub mcp_connecting: bool,
     pub mcp_tool_running: bool,
+    pub compacting_context: bool,
+    pub workspace_busy: bool,
     pub importing_history: bool,
     pub searching: bool,
 }
@@ -26,6 +28,8 @@ impl LoadingOperations {
             || self.generating_response
             || self.mcp_connecting
             || self.mcp_tool_running
+            || self.compacting_context
+            || self.workspace_busy
             || self.importing_history
             || self.searching
     }
@@ -43,6 +47,10 @@ impl LoadingOperations {
             Some("Sending message")
         } else if self.generating_response {
             Some("Generating")
+        } else if self.compacting_context {
+            Some("Compacting context")
+        } else if self.workspace_busy {
+            Some("Workspace task")
         } else if self.mcp_tool_running {
             Some("Running MCP tool")
         } else if self.mcp_connecting {

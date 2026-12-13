@@ -284,6 +284,10 @@ async fn run_status(as_json: bool) -> Result<()> {
     let rl = client.rate_limits_read().await.ok().flatten();
     client.shutdown().await;
 
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| ".".into());
+
     if as_json {
         println!(
             "{}",
@@ -292,16 +296,25 @@ async fn run_status(as_json: bool) -> Result<()> {
                 "codex_version": codex_ver,
                 "auth": auth,
                 "rate_limits": rl,
+                "workspace": cwd,
                 "billing_model": "chatgpt-account-only"
             })
         );
     } else {
         println!("Codex CLI: {}", codex_ver.as_deref().unwrap_or("unknown"));
+        println!("Workspace: {cwd}");
         println!("Auth status: {auth:?}");
         if let Some(r) = rl
             && let Some(p) = r.primary
         {
-            println!("Primary allowance window: {:.1}% used", p.used_percent);
+            let reset = p
+                .countdown_label(chrono::Utc::now().timestamp())
+                .unwrap_or_else(|| "unknown".into());
+            println!(
+                "Primary quota: {:.1}% remaining ({:.1}% used, resets {reset})",
+                p.remaining_percent(),
+                p.used_percent
+            );
         }
         println!("Billing mode: ChatGPT account only (no API key fallback)");
     }
@@ -319,9 +332,13 @@ async fn run_models(as_json: bool) -> Result<()> {
     } else {
         for m in models.into_iter().filter(|m| !m.hidden) {
             let def = if m.is_default { "*" } else { " " };
+            let ctx = m
+                .context_window
+                .map(|c| format!("{}k", c / 1000))
+                .unwrap_or_else(|| "unknown".into());
             println!(
-                "{def} {:<24} {:<24} {}",
-                m.model, m.display_name, m.description
+                "{def} {:<20} {:<20} ctx:{:<8} {}",
+                m.model, m.display_name, ctx, m.description
             );
         }
     }

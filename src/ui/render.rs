@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 use crate::config::AmoledAccent;
 use crate::domain::{
-    ApprovalKind, AuthFlowState, ConnectionState, ConversationSource, MessageRole,
+    ApprovalKind, AuthFlowState, ConnectionState, ConversationSource, MessageRole, QuotaHealth,
 };
 use crate::markdown::render_markdown;
 use crate::mcp::McpConnectionLabel;
@@ -15,7 +15,7 @@ use crate::theme::{EffectiveColorDepth, Theme};
 use crate::ui::logo::{compact_logo_spans, logo_lines};
 use crate::ui::state::{
     IntegrationsTab, MainFocus, Modal, Screen, SettingsCategory, SettingsToggle, SidebarFilter,
-    UiState,
+    UiState, message_actions_for,
 };
 
 pub fn render_app(
@@ -42,6 +42,45 @@ pub fn render_app(
     if let Some(modal) = state.modal.clone() {
         render_modal(frame, area, state, &modal, theme);
     }
+
+    if let Some(toast) = state.toast.clone() {
+        render_toast_overlay(frame, area, &toast.message, toast.is_error, theme);
+    }
+}
+
+fn render_toast_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    message: &str,
+    is_error: bool,
+    theme: &Theme,
+) {
+    if area.width < 20 || area.height < 4 {
+        return;
+    }
+    let text_w = unicode_width::UnicodeWidthStr::width(message) as u16;
+    let w = (text_w + 6).min(area.width.saturating_sub(4)).max(18);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(w + 2),
+        y: area.y + 1,
+        width: w,
+        height: 3.min(area.height),
+    };
+    frame.render_widget(Clear, rect);
+    let accent = if is_error { theme.error } else { theme.primary };
+    let text_fg = if is_error { theme.error } else { theme.success };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(accent))
+        .style(Style::default().bg(theme.surface_elevated));
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!(" {message}"),
+            Style::default().fg(text_fg).add_modifier(Modifier::BOLD),
+        ))
+        .block(block),
+        rect,
+    );
 }
 
 fn render_welcome(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Theme) {
@@ -571,12 +610,119 @@ fn render_main(
     let composer_lines = state.composer.lines.len().clamp(1, 5) as u16 + 2;
     let right_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(5), Constraint::Length(composer_lines)])
+        .constraints([
+            Constraint::Min(5),
+            Constraint::Length(1),
+            Constraint::Length(composer_lines),
+        ])
         .split(chat_area);
 
     render_chat_pane(frame, right_chunks[0], state, theme, color_depth);
-    render_composer(frame, right_chunks[1], state, theme);
+    render_context_bar(frame, right_chunks[1], state, theme);
+    render_composer(frame, right_chunks[2], state, theme);
     render_footer(frame, chunks[2], state, theme);
+}
+
+fn quota_color(health: QuotaHealth, theme: &Theme) -> Color {
+    match health {
+        QuotaHealth::Healthy => theme.success,
+        QuotaHealth::Low => theme.warning,
+        QuotaHealth::Critical | QuotaHealth::Exhausted => theme.error,
+        QuotaHealth::Unknown => theme.text_muted,
+    }
+}
+
+fn progress_bar(percent_used: f64, width: usize) -> String {
+    let pct = percent_used.clamp(0.0, 100.0);
+    let filled = ((pct / 100.0) * width as f64).round() as usize;
+    let filled = filled.min(width);
+    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+}
+
+fn format_tokens(n: i64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn render_context_bar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Theme) {
+    state.layout.context_bar_area = Some(area);
+    let ctx = &state.context_usage;
+    let health = ctx.health();
+    let bar_fg = quota_color(health, theme);
+    let exact_lbl = if ctx.is_exact { "exact" } else { "est" };
+
+    let mut spans = vec![Span::raw("  ")];
+    if let (Some(max_tok), Some(pct)) = (ctx.max_context_tokens, ctx.usage_percent()) {
+        let bar = progress_bar(pct, 10);
+        spans.push(Span::styled(format!("{bar} "), Style::default().fg(bar_fg)));
+        spans.push(Span::styled(
+            format!(
+                "Context: {}/{} ({:.0}% · {exact_lbl})",
+                format_tokens(ctx.used_tokens),
+                format_tokens(max_tok),
+                pct
+            ),
+            Style::default().fg(theme.text_secondary),
+        ));
+    } else {
+        spans.push(Span::styled(
+            "░░░░░░░░░░ ",
+            Style::default().fg(theme.text_muted),
+        ));
+        spans.push(Span::styled(
+            format!(
+                "Context: {} ({exact_lbl} · max unadvertised)",
+                format_tokens(ctx.used_tokens)
+            ),
+            Style::default().fg(theme.text_muted),
+        ));
+    }
+
+    let dcp_badge = if state.anim.ops.compacting_context {
+        format!("  {} DCP COMPACTING", state.anim.arc())
+    } else if state.config.dcp.enabled {
+        "  DCP:ON".to_string()
+    } else {
+        "  DCP:OFF".to_string()
+    };
+    spans.push(Span::styled(
+        dcp_badge,
+        Style::default().fg(if state.anim.ops.compacting_context {
+            theme.primary
+        } else if state.config.dcp.enabled {
+            theme.info
+        } else {
+            theme.text_muted
+        }),
+    ));
+
+    let mode_lbl = format!(
+        "  [{}]",
+        state
+            .last_turn_intent
+            .as_ref()
+            .map(|i| i.mode.badge())
+            .unwrap_or_else(|| match state.config.workspace.execution_mode {
+                crate::workspace::ExecutionModePreference::Auto => "AUTO",
+                crate::workspace::ExecutionModePreference::Answer => "ANSWER",
+                crate::workspace::ExecutionModePreference::Workspace => "WORKSPACE",
+                crate::workspace::ExecutionModePreference::Command => "COMMAND",
+            })
+    );
+    spans.push(Span::styled(
+        mode_lbl,
+        Style::default().fg(theme.text_muted),
+    ));
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.background)),
+        area,
+    );
 }
 
 fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Theme) {
@@ -588,15 +734,31 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Th
     let mut left_spans = vec![Span::raw("  ")];
     left_spans.extend(compact_logo_spans(theme));
 
+    let ws_chip = format!(" ◫ {} ", state.workspace.name);
+    let left_after_logo: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
+    state.layout.top_bar_workspace = Some(Rect {
+        x: rows[0].x + left_after_logo as u16 + 1,
+        y: rows[0].y,
+        width: ws_chip.chars().count() as u16,
+        height: 1,
+    });
+    left_spans.push(Span::raw(" "));
+    left_spans.push(Span::styled(
+        ws_chip,
+        Style::default()
+            .bg(theme.surface_elevated)
+            .fg(theme.text_secondary),
+    ));
+
     if let Some(conv) = &state.active_conversation {
         if conv.source == ConversationSource::Imported {
             left_spans.push(Span::styled(
-                "  [IMPORTED · READ-ONLY]",
+                " [IMPORTED · READ-ONLY]",
                 Style::default().fg(theme.warning),
             ));
         } else if conv.continued_from_id.is_some() {
             left_spans.push(Span::styled(
-                "  [CONTINUED CONTEXT]",
+                " [CONTINUED]",
                 Style::default().fg(theme.info),
             ));
         }
@@ -608,6 +770,20 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Th
         "⚠ Models unavailable".to_string()
     } else {
         state.effective_model_display()
+    };
+
+    let (quota_text, quota_fg) = if let Some(rl) = &state.rate_limits {
+        let h = rl.health();
+        let fg = quota_color(h, theme);
+        if rl.is_exhausted() {
+            ("Quota: 0% (Limit)".to_string(), fg)
+        } else if let Some(p) = &rl.primary {
+            (format!("Quota: {:.0}%", p.remaining_percent()), fg)
+        } else {
+            ("Quota: ?".to_string(), theme.text_muted)
+        }
+    } else {
+        ("Quota: --".to_string(), theme.text_muted)
     };
 
     let auth_badge = state.auth.status_badge();
@@ -635,16 +811,21 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Th
     };
 
     let model_chip = format!(" {model_text} ");
+    let quota_chip = format!(" {quota_text} ");
     let account_chip = format!(" {auth_badge}: {auth_who} ");
     let conn_chip = format!(" {conn_label} ");
 
     let left_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
-    let right_len =
-        model_chip.chars().count() + account_chip.chars().count() + conn_chip.chars().count() + 4;
+    let right_len = model_chip.chars().count()
+        + quota_chip.chars().count()
+        + account_chip.chars().count()
+        + conn_chip.chars().count()
+        + 6;
     let pad = (rows[0].width as usize).saturating_sub(left_len + right_len);
 
     let model_x = rows[0].x + (left_len + pad) as u16;
-    let conn_x = model_x + model_chip.chars().count() as u16 + 1;
+    let quota_x = model_x + model_chip.chars().count() as u16 + 1;
+    let conn_x = quota_x + quota_chip.chars().count() as u16 + 1;
     let acc_x = conn_x + conn_chip.chars().count() as u16 + 1;
 
     if rows[0].width > right_len as u16 {
@@ -652,6 +833,12 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Th
             x: model_x,
             y: rows[0].y,
             width: model_chip.chars().count() as u16,
+            height: 1,
+        });
+        state.layout.top_bar_quota = Some(Rect {
+            x: quota_x,
+            y: rows[0].y,
+            width: quota_chip.chars().count() as u16,
             height: 1,
         });
         state.layout.top_bar_account = Some(Rect {
@@ -673,6 +860,14 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Th
                 theme.text_primary
             },
         ),
+    ));
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(
+        quota_chip,
+        Style::default()
+            .bg(theme.surface_elevated)
+            .fg(quota_fg)
+            .add_modifier(Modifier::BOLD),
     ));
     spans.push(Span::raw(" "));
     spans.push(Span::styled(
@@ -734,7 +929,8 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Th
             Constraint::Length(2), // New chat
             Constraint::Length(2), // Filter tabs
             Constraint::Min(4),    // List
-            Constraint::Length(2), // Bottom links
+            Constraint::Length(3), // Quota + workspace summary
+            Constraint::Length(1), // Bottom links
         ])
         .split(inner);
 
@@ -871,12 +1067,61 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Th
 
     frame.render_widget(List::new(items), sections[2]);
 
+    // Compact Quota & Workspace card in sidebar
+    state.layout.sidebar_quota_area = Some(sections[3]);
+    let now_ts = Utc::now().timestamp();
+    let quota_line = if let Some(rl) = &state.rate_limits {
+        let h = rl.health();
+        let fg = quota_color(h, theme);
+        if let Some(p) = &rl.primary {
+            let rem = p.remaining_percent();
+            let bar = progress_bar(p.used_percent, 8);
+            let reset = p
+                .countdown_label(now_ts)
+                .map(|c| format!(" · {c}"))
+                .unwrap_or_default();
+            Line::from(vec![
+                Span::styled(format!("{bar} "), Style::default().fg(fg)),
+                Span::styled(
+                    format!("{rem:.0}%{reset}"),
+                    Style::default().fg(fg).add_modifier(Modifier::BOLD),
+                ),
+            ])
+        } else {
+            Line::from(Span::styled(
+                format!("Quota: {}", h.label()),
+                Style::default().fg(fg),
+            ))
+        }
+    } else {
+        Line::from(Span::styled(
+            "░░░░░░░░ Quota: --",
+            Style::default().fg(theme.text_muted),
+        ))
+    };
+    let ws_line = Line::from(vec![
+        Span::styled("◫ ", Style::default().fg(theme.primary)),
+        Span::styled(
+            state
+                .workspace
+                .name
+                .chars()
+                .take(sections[3].width.saturating_sub(4) as usize)
+                .collect::<String>(),
+            Style::default().fg(theme.text_secondary),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(vec![quota_line, ws_line]).style(Style::default().bg(theme.surface)),
+        sections[3],
+    );
+
     // Bottom navigation links with exact mouse rects
     let mcp_lbl = "MCP";
     let set_lbl = "Settings";
     let help_lbl = "Help";
-    let bx = sections[3].x;
-    let by = sections[3].y;
+    let bx = sections[4].x;
+    let by = sections[4].y;
     state.layout.sidebar_nav_integrations = Some(Rect {
         x: bx,
         y: by,
@@ -904,21 +1149,30 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Th
             Span::styled(" · ", Style::default().fg(theme.text_muted)),
             Span::styled(help_lbl, Style::default().fg(theme.text_muted)),
         ])),
-        sections[3],
+        sections[4],
     );
 }
 
 #[derive(Debug, Clone, Copy)]
-enum LineTag {
-    CopyActions {
-        msg_idx: usize,
-        plain_end_col: u16,
-        md_start_col: u16,
-        md_end_col: u16,
-    },
-    CodeBlock {
-        block_idx: usize,
-    },
+struct LineMeta {
+    msg_idx: Option<usize>,
+    code_copy: Option<(usize, u16, u16)>,
+}
+
+fn pad_line_to_width(mut line: Line<'static>, width: usize, bg: Color) -> Line<'static> {
+    let used: usize = line
+        .spans
+        .iter()
+        .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+    if used < width {
+        line.spans.push(Span::styled(
+            " ".repeat(width - used),
+            Style::default().bg(bg),
+        ));
+    }
+    line.style = line.style.bg(bg);
+    line
 }
 
 fn render_chat_pane(
@@ -952,21 +1206,21 @@ fn render_chat_pane(
             .unwrap_or_default();
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme.warning))
+            .border_style(Style::default().fg(theme.error))
             .style(Style::default().bg(theme.surface_elevated));
         let text = vec![
             Line::from(Span::styled(
                 format!(
-                    "Usage limit reached for model '{}'{}",
+                    "✕ Usage limit reached for model '{}'{}",
                     notice.model, reset_info
                 ),
                 Style::default()
-                    .fg(theme.warning)
+                    .fg(theme.error)
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
                 format!(
-                    "Account allowance exhausted ({}). Wait until reset; Chaty will not switch to paid API billing.",
+                    "Account allowance exhausted ({}). Wait until reset; unsent draft preserved.",
                     notice.message
                 ),
                 Style::default().fg(theme.text_secondary),
@@ -1036,7 +1290,7 @@ fn render_chat_pane(
     }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut line_tags: Vec<Option<LineTag>> = Vec::new();
+    let mut line_meta: Vec<LineMeta> = Vec::new();
     let mut all_code_blocks = Vec::new();
 
     if state.messages.is_empty()
@@ -1044,122 +1298,225 @@ fn render_chat_pane(
         && state.streaming_turn_id.is_none()
     {
         lines.push(Line::default());
-        line_tags.push(None);
+        line_meta.push(LineMeta {
+            msg_idx: None,
+            code_copy: None,
+        });
         lines.push(Line::from(Span::styled(
             "Start a conversation",
             Style::default()
                 .fg(theme.text_primary)
                 .add_modifier(Modifier::BOLD),
         )));
-        line_tags.push(None);
+        line_meta.push(LineMeta {
+            msg_idx: None,
+            code_copy: None,
+        });
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Workspace: {} ({}) · Mode: {}",
+                state.workspace.name,
+                state.workspace.root.display(),
+                state.config.workspace.execution_mode.label()
+            ),
+            Style::default().fg(theme.text_secondary),
+        )));
+        line_meta.push(LineMeta {
+            msg_idx: None,
+            code_copy: None,
+        });
         lines.push(Line::from(Span::styled(
             "Type below and press Enter to send, Shift+Enter for newline, or Ctrl+K for commands.",
             Style::default().fg(theme.text_muted),
         )));
-        line_tags.push(None);
+        line_meta.push(LineMeta {
+            msg_idx: None,
+            code_copy: None,
+        });
     } else {
         let max_w = msg_area.width.saturating_sub(2) as usize;
         for (idx, msg) in state.messages.iter().enumerate() {
             let is_focused =
                 state.focus == MainFocus::Messages && state.focused_message_idx == Some(idx);
 
-            let (role_lbl, role_color, role_bg) = match msg.role {
-                MessageRole::User => ("You", theme.info, theme.user_message),
-                MessageRole::Assistant => ("Assistant", theme.primary, theme.assistant_message),
-                MessageRole::Tool => ("MCP Tool", theme.warning, theme.surface_elevated),
-                MessageRole::System => ("System", theme.text_muted, theme.surface),
+            let ts_label = DateTime::from_timestamp(msg.created_at, 0)
+                .map(|dt| {
+                    let local: DateTime<Local> = dt.into();
+                    local.format("%H:%M").to_string()
+                })
+                .unwrap_or_default();
+
+            let (stripe, role_lbl, role_color, band_bg, is_full_band) = match msg.role {
+                MessageRole::User => (
+                    "▌ ",
+                    "You",
+                    theme.primary,
+                    if is_focused {
+                        theme.selection_background
+                    } else {
+                        theme.user_message
+                    },
+                    true,
+                ),
+                MessageRole::Assistant => (
+                    "◆ ",
+                    "Assistant",
+                    theme.primary,
+                    if is_focused {
+                        theme.selection_background
+                    } else {
+                        theme.background
+                    },
+                    false,
+                ),
+                MessageRole::Tool => (
+                    "▎ ",
+                    msg.tool_server.as_deref().unwrap_or("Tool"),
+                    theme.warning,
+                    if is_focused {
+                        theme.selection_background
+                    } else {
+                        theme.surface_elevated
+                    },
+                    true,
+                ),
+                MessageRole::System => {
+                    let is_err = msg.content.starts_with("Error:")
+                        || msg.content.starts_with("✕")
+                        || msg.tool_status.as_deref() == Some("error");
+                    (
+                        "▎ ",
+                        if is_err { "Error" } else { "System" },
+                        if is_err { theme.error } else { theme.info },
+                        if is_focused {
+                            theme.selection_background
+                        } else {
+                            theme.surface
+                        },
+                        true,
+                    )
+                }
             };
 
-            let mut header_spans = vec![Span::styled(
-                format!(" {role_lbl}"),
-                Style::default().fg(role_color).add_modifier(Modifier::BOLD),
-            )];
+            let mut header_spans = vec![
+                Span::styled(
+                    stripe,
+                    Style::default().fg(role_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    role_lbl.to_string(),
+                    Style::default().fg(role_color).add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if let Some(tool) = &msg.tool_name {
+                header_spans.push(Span::styled(
+                    format!(" · {tool}"),
+                    Style::default().fg(theme.text_primary),
+                ));
+            }
+            if let Some(status) = &msg.tool_status {
+                let st_color = if status == "completed" || status == "ok" {
+                    theme.success
+                } else if status == "failed" || status == "error" {
+                    theme.error
+                } else {
+                    theme.warning
+                };
+                header_spans.push(Span::styled(
+                    format!(" [{status}]"),
+                    Style::default().fg(st_color),
+                ));
+            }
             if let Some(m) = &msg.model {
                 header_spans.push(Span::styled(
                     format!(" · {m}"),
                     Style::default().fg(theme.text_muted),
                 ));
             }
-            if is_focused {
+            if !ts_label.is_empty() {
                 header_spans.push(Span::styled(
-                    "   [y Copy | M Copy Markdown | c Copy code]",
-                    Style::default().fg(theme.success),
+                    format!(" · {ts_label}"),
+                    Style::default().fg(theme.text_muted),
                 ));
             }
-            lines.push(Line::from(header_spans).style(Style::default().bg(role_bg)));
-            line_tags.push(None);
+
+            let mut header_line = Line::from(header_spans);
+            if is_full_band || is_focused {
+                header_line = pad_line_to_width(header_line, max_w, band_bg);
+            }
+            lines.push(header_line);
+            line_meta.push(LineMeta {
+                msg_idx: Some(idx),
+                code_copy: None,
+            });
 
             let block_offset = all_code_blocks.len();
+            let content_w = max_w.saturating_sub(2).max(24);
             let rendered = render_markdown(
                 &msg.id,
                 &msg.raw_markdown,
                 theme,
                 color_depth,
-                max_w,
+                content_w,
                 if is_focused {
                     state.focused_code_block_idx
                 } else {
                     None
                 },
             );
-            let mut seen_code_headers = 0usize;
-            for mut l in rendered.lines {
-                let first_text = l.spans.first().map(|s| s.content.as_ref()).unwrap_or("");
-                let tag = if first_text.contains("[Copy code]") || first_text.starts_with("```") {
-                    let b_idx = block_offset + seen_code_headers;
-                    if b_idx < block_offset + rendered.code_blocks.len() {
-                        seen_code_headers += 1;
-                        Some(LineTag::CodeBlock { block_idx: b_idx })
+
+            for (r_idx, mut l) in rendered.lines.into_iter().enumerate() {
+                let code_copy = rendered
+                    .code_block_headers
+                    .iter()
+                    .find(|h| h.header_line_idx == r_idx)
+                    .map(|h| {
+                        (
+                            block_offset + h.block_index,
+                            (h.copy_btn_col_start + 2) as u16,
+                            (h.copy_btn_col_end + 2) as u16,
+                        )
+                    });
+
+                if code_copy.is_none() {
+                    let prefix_span = if is_full_band {
+                        Span::styled(stripe, Style::default().fg(role_color).bg(band_bg))
                     } else {
-                        None
+                        Span::styled("  ", Style::default().bg(band_bg))
+                    };
+                    let mut new_spans = Vec::with_capacity(l.spans.len() + 1);
+                    new_spans.push(prefix_span);
+                    new_spans.extend(l.spans);
+                    l.spans = new_spans;
+                    if is_full_band || is_focused {
+                        l = pad_line_to_width(l, max_w, band_bg);
                     }
                 } else {
-                    None
-                };
-                if is_focused {
-                    l = l.style(Style::default().bg(theme.selection_background));
-                } else {
-                    l = l.style(Style::default().bg(role_bg));
+                    let prefix_span = if is_full_band {
+                        Span::styled(stripe, Style::default().fg(role_color).bg(band_bg))
+                    } else {
+                        Span::styled("  ", Style::default().bg(band_bg))
+                    };
+                    let mut new_spans = Vec::with_capacity(l.spans.len() + 1);
+                    new_spans.push(prefix_span);
+                    new_spans.extend(l.spans);
+                    l.spans = new_spans;
                 }
+
                 lines.push(l);
-                line_tags.push(tag);
+                line_meta.push(LineMeta {
+                    msg_idx: Some(idx),
+                    code_copy,
+                });
             }
             all_code_blocks.extend(rendered.code_blocks);
 
-            if msg.role == MessageRole::Assistant || msg.role == MessageRole::User {
-                let plain_lbl = " [Copy] ";
-                let sep_lbl = " · ";
-                let md_lbl = " [Markdown] ";
-                lines.push(
-                    Line::from(vec![
-                        Span::styled(
-                            plain_lbl,
-                            Style::default()
-                                .fg(theme.primary_hover)
-                                .bg(theme.surface_elevated),
-                        ),
-                        Span::styled(sep_lbl, Style::default().fg(theme.text_muted)),
-                        Span::styled(
-                            md_lbl,
-                            Style::default()
-                                .fg(theme.text_secondary)
-                                .bg(theme.surface_elevated),
-                        ),
-                    ])
-                    .style(Style::default().bg(role_bg)),
-                );
-                line_tags.push(Some(LineTag::CopyActions {
-                    msg_idx: idx,
-                    plain_end_col: plain_lbl.len() as u16,
-                    md_start_col: (plain_lbl.len() + sep_lbl.len()) as u16,
-                    md_end_col: (plain_lbl.len() + sep_lbl.len() + md_lbl.len()) as u16,
-                }));
-            }
-            lines.push(Line::from(Span::styled(
-                "─".repeat(max_w.min(56)),
-                Style::default().fg(theme.border_subtle),
-            )));
-            line_tags.push(None);
+            // Clean breathing space between messages without clunky box clutter
+            lines.push(Line::default());
+            line_meta.push(LineMeta {
+                msg_idx: None,
+                code_copy: None,
+            });
         }
 
         if state.streaming_turn_id.is_some()
@@ -1169,13 +1526,13 @@ fn render_chat_pane(
             let spinner = state.anim.arc();
             let status_label =
                 if state.anim.ops.sending_message && state.streaming_turn_id.is_none() {
-                    format!("   {spinner} Sending")
+                    format!("  {spinner} Sending")
                 } else {
-                    format!("   {spinner} Generating")
+                    format!("  {spinner} Generating")
                 };
             lines.push(Line::from(vec![
                 Span::styled(
-                    " Assistant",
+                    "◆ Assistant",
                     Style::default()
                         .fg(theme.primary)
                         .add_modifier(Modifier::BOLD),
@@ -1188,31 +1545,44 @@ fn render_chat_pane(
                 ),
                 Span::styled("  (Esc to stop)", Style::default().fg(theme.text_muted)),
             ]));
-            line_tags.push(None);
+            line_meta.push(LineMeta {
+                msg_idx: None,
+                code_copy: None,
+            });
 
             if !state.streaming_reasoning.is_empty() && state.streaming_buffer.is_empty() {
                 lines.push(Line::from(Span::styled(
                     format!(
-                        " Thinking: {}",
+                        "  Thinking: {}",
                         state.streaming_reasoning.lines().last().unwrap_or("")
                     ),
                     Style::default()
                         .fg(theme.text_muted)
                         .add_modifier(Modifier::ITALIC),
                 )));
-                line_tags.push(None);
+                line_meta.push(LineMeta {
+                    msg_idx: None,
+                    code_copy: None,
+                });
             }
             let rendered = render_markdown(
                 "streaming",
                 &format!("{}▍", state.streaming_buffer),
                 theme,
                 color_depth,
-                max_w,
+                max_w.saturating_sub(2).max(24),
                 None,
             );
-            for l in rendered.lines {
+            for mut l in rendered.lines {
+                let mut new_spans = Vec::with_capacity(l.spans.len() + 1);
+                new_spans.push(Span::raw("  "));
+                new_spans.extend(l.spans);
+                l.spans = new_spans;
                 lines.push(l);
-                line_tags.push(None);
+                line_meta.push(LineMeta {
+                    msg_idx: None,
+                    code_copy: None,
+                });
             }
         }
     }
@@ -1227,53 +1597,62 @@ fn render_chat_pane(
     }
     let scroll_top = max_scroll.saturating_sub(state.chat_scroll_from_bottom);
 
-    for (rel_y, tag_opt) in line_tags
+    // Map visible message row rectangles and top-right code-block copy buttons.
+    let mut active_msg_span: Option<(usize, u16, u16)> = None;
+    for (rel_y, meta) in line_meta
         .iter()
         .skip(scroll_top)
         .take(visible_h)
         .enumerate()
     {
-        if let Some(tag) = tag_opt {
-            let y = msg_area.y + rel_y as u16;
-            match *tag {
-                LineTag::CopyActions {
-                    msg_idx,
-                    plain_end_col,
-                    md_start_col,
-                    md_end_col,
-                } => {
-                    state.layout.message_copy_plain.push((
-                        msg_idx,
-                        Rect {
-                            x: msg_area.x,
-                            y,
-                            width: plain_end_col,
-                            height: 1,
-                        },
-                    ));
-                    state.layout.message_copy_md.push((
-                        msg_idx,
-                        Rect {
-                            x: msg_area.x + md_start_col,
-                            y,
-                            width: md_end_col.saturating_sub(md_start_col),
-                            height: 1,
-                        },
-                    ));
-                }
-                LineTag::CodeBlock { block_idx } => {
-                    state.layout.code_block_copy.push((
-                        block_idx,
-                        Rect {
-                            x: msg_area.x,
-                            y,
-                            width: msg_area.width,
-                            height: 1,
-                        },
-                    ));
-                }
+        let y = msg_area.y + rel_y as u16;
+        if let Some((block_idx, col_start, col_end)) = meta.code_copy {
+            let x = msg_area.x.saturating_add(col_start);
+            let w = col_end.saturating_sub(col_start).max(4);
+            if x < msg_area.x + msg_area.width {
+                state.layout.code_block_copy.push((
+                    block_idx,
+                    Rect {
+                        x,
+                        y,
+                        width: w.min((msg_area.x + msg_area.width).saturating_sub(x)),
+                        height: 1,
+                    },
+                ));
             }
         }
+        match (active_msg_span, meta.msg_idx) {
+            (Some((cur_id, start_y, end_y)), Some(m_id)) if cur_id == m_id && end_y + 1 == y => {
+                active_msg_span = Some((cur_id, start_y, y));
+            }
+            (Some((cur_id, start_y, end_y)), next) => {
+                state.layout.message_rows.push((
+                    cur_id,
+                    Rect {
+                        x: msg_area.x,
+                        y: start_y,
+                        width: msg_area.width,
+                        height: end_y.saturating_sub(start_y) + 1,
+                    },
+                ));
+                active_msg_span = next.map(|m_id| (m_id, y, y));
+            }
+            (None, Some(m_id)) => {
+                active_msg_span = Some((m_id, y, y));
+            }
+            (None, None) => {}
+        }
+    }
+    if let Some((cur_id, start_y, end_y)) = active_msg_span {
+        state.layout.message_rows.push((
+            cur_id,
+            Rect {
+                x: msg_area.x,
+                y: start_y,
+                width: msg_area.width,
+                height: end_y.saturating_sub(start_y) + 1,
+            },
+        ));
     }
 
     frame.render_widget(
@@ -1375,32 +1754,15 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &T
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
-    if let Some(toast) = &state.toast {
-        let color = if toast.is_error {
-            theme.error
-        } else {
-            theme.success
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!("  {}", toast.message),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            )))
-            .style(Style::default().bg(theme.surface)),
-            area,
-        );
-        return;
-    }
-
     let hint = match state.focus {
         MainFocus::Composer => {
-            "  Ctrl+K Commands  Ctrl+P Search  Enter Send  Shift+Enter Newline  Tab Focus  Ctrl+B Sidebar"
+            "  Ctrl+K Commands  Ctrl+P Search  Enter Send  Shift+Enter Newline  Click Msg Actions  Ctrl+B Sidebar"
         }
         MainFocus::Sidebar => {
             "  ↑/↓ or Click Open  b Bookmark  r Rename  a Archive  Tab Composer  Ctrl+K Commands"
         }
         MainFocus::Messages => {
-            "  ↑/↓ Select Msg  y Copy  M Copy MD  c Copy Code  [/] Next Code  Tab Composer"
+            "  ↑/↓ Select Msg  Enter Actions  y Copy  M Copy MD  c Copy Code  [/] Next Code  Tab Composer"
         }
     };
 
@@ -1745,44 +2107,34 @@ fn render_settings(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &T
     };
 
     match state.settings_category {
-        SettingsCategory::Account => {
-            lines.push(Line::from(vec![
-                Span::styled("Status: ", Style::default().fg(theme.text_secondary)),
-                Span::styled(
-                    format!(
-                        "{} ({})",
-                        state.auth.status_badge(),
-                        state.auth.account_label()
-                    ),
-                    Style::default()
-                        .fg(if state.auth.is_authenticated() {
-                            theme.success
-                        } else {
-                            theme.warning
-                        })
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-            lines.push(Line::from(Span::styled(
-                "Billing model: ChatGPT Account Only (no API key fallback)",
-                Style::default().fg(theme.text_muted),
-            )));
+        SettingsCategory::General => {
+            for l in logo_lines(theme, detail_area.width, 6) {
+                lines.push(l);
+            }
             lines.push(Line::default());
-            push_btn(
-                &mut state.layout.settings_toggles,
-                &mut lines,
-                SettingsToggle::SignInBrowser,
-                " [1] Sign in with ChatGPT (Browser) ",
-                Style::default()
-                    .bg(theme.accent_muted)
-                    .fg(theme.primary_hover)
-                    .add_modifier(Modifier::BOLD),
+            lines.push(Line::from(format!(
+                "Chaty version: {}",
+                env!("CARGO_PKG_VERSION")
+            )));
+            lines.push(Line::from(
+                "Primary runtime: Official OpenAI Codex App Server (ChatGPT account-only)",
+            ));
+            lines.push(Line::from(
+                "Config path: ~/.config/chaty/config.toml (0600)",
+            ));
+            lines.push(Line::from(
+                "Database path: ~/.local/share/chaty/chaty.db (0600)",
+            ));
+            lines.push(Line::default());
+            let auto_lbl = format!(
+                " [n] Auto-name conversations after 2 exchanges: {} ",
+                state.config.auto_name_conversations
             );
             push_btn(
                 &mut state.layout.settings_toggles,
                 &mut lines,
-                SettingsToggle::SignInDevice,
-                " [2] Sign in with Device Code ",
+                SettingsToggle::ToggleAutoNaming,
+                &auto_lbl,
                 Style::default()
                     .bg(theme.surface_elevated)
                     .fg(theme.text_primary),
@@ -1790,36 +2142,11 @@ fn render_settings(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &T
             push_btn(
                 &mut state.layout.settings_toggles,
                 &mut lines,
-                SettingsToggle::SignOut,
-                " [l] Sign Out ",
-                Style::default().bg(theme.surface_elevated).fg(theme.error),
-            );
-        }
-        SettingsCategory::Models => {
-            lines.push(Line::from(format!(
-                "Current model: {}",
-                state.effective_model_display()
-            )));
-            lines.push(Line::from(format!(
-                "Discovered models: {}",
-                state.models.len()
-            )));
-            if let Some(err) = &state.model_load_error {
-                lines.push(Line::from(Span::styled(
-                    format!("Model error: {err}"),
-                    Style::default().fg(theme.warning),
-                )));
-            }
-            lines.push(Line::default());
-            push_btn(
-                &mut state.layout.settings_toggles,
-                &mut lines,
-                SettingsToggle::OpenModels,
-                " [Enter / Ctrl+M] Select Model ",
+                SettingsToggle::ImportArchive,
+                " [i] Import Official ChatGPT ZIP Export ",
                 Style::default()
                     .bg(theme.accent_muted)
-                    .fg(theme.primary_hover)
-                    .add_modifier(Modifier::BOLD),
+                    .fg(theme.primary_hover),
             );
         }
         SettingsCategory::Appearance => {
@@ -1912,31 +2239,467 @@ fn render_settings(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &T
                     .bg(theme.surface_elevated)
                     .fg(theme.text_primary),
             );
-            let mouse_lbl = format!(
-                " [m] Mouse support: {} ",
-                state.config.appearance.mouse_enabled
+        }
+        SettingsCategory::Models => {
+            lines.push(Line::from(format!(
+                "Current model: {}",
+                state.effective_model_display()
+            )));
+            let cap_lbl = state
+                .active_model_context_window()
+                .map(|c| format!("{c} tokens"))
+                .unwrap_or_else(|| "Not advertised by runtime".to_string());
+            lines.push(Line::from(format!("Model context capacity: {cap_lbl}")));
+            lines.push(Line::from(format!(
+                "Discovered models: {}",
+                state.models.len()
+            )));
+            if let Some(err) = &state.model_load_error {
+                lines.push(Line::from(Span::styled(
+                    format!("Model error: {err}"),
+                    Style::default().fg(theme.warning),
+                )));
+            }
+            lines.push(Line::default());
+            push_btn(
+                &mut state.layout.settings_toggles,
+                &mut lines,
+                SettingsToggle::OpenModels,
+                " [Enter / Ctrl+M] Select Model ",
+                Style::default()
+                    .bg(theme.accent_muted)
+                    .fg(theme.primary_hover)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+        SettingsCategory::AccountAndQuota => {
+            lines.push(Line::from(vec![
+                Span::styled("Account: ", Style::default().fg(theme.text_secondary)),
+                Span::styled(
+                    format!(
+                        "{} ({})",
+                        state.auth.status_badge(),
+                        state.auth.account_label()
+                    ),
+                    Style::default()
+                        .fg(if state.auth.is_authenticated() {
+                            theme.success
+                        } else {
+                            theme.warning
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                "Billing model: ChatGPT Account Only (no API key fallback)",
+                Style::default().fg(theme.text_muted),
+            )));
+            lines.push(Line::default());
+
+            let now_ts = Utc::now().timestamp();
+            if let Some(rl) = &state.rate_limits {
+                let h = rl.health();
+                let q_fg = quota_color(h, theme);
+                lines.push(Line::from(vec![
+                    Span::styled("Quota status: ", Style::default().fg(theme.text_secondary)),
+                    Span::styled(
+                        h.label(),
+                        Style::default().fg(q_fg).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                if let Some(p) = &rl.primary {
+                    let bar = progress_bar(p.used_percent, 16);
+                    let reset = p
+                        .countdown_label(now_ts)
+                        .unwrap_or_else(|| "reset unknown".to_string());
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  Primary   {bar} "), Style::default().fg(q_fg)),
+                        Span::styled(
+                            format!(
+                                "{:.0}% used · {:.0}% left · resets {}",
+                                p.used_percent,
+                                p.remaining_percent(),
+                                reset
+                            ),
+                            Style::default().fg(theme.text_primary),
+                        ),
+                    ]));
+                }
+                if let Some(s) = &rl.secondary {
+                    let sh = s.health();
+                    let s_fg = quota_color(sh, theme);
+                    let bar = progress_bar(s.used_percent, 16);
+                    let reset = s
+                        .countdown_label(now_ts)
+                        .unwrap_or_else(|| "reset unknown".to_string());
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  Secondary {bar} "), Style::default().fg(s_fg)),
+                        Span::styled(
+                            format!(
+                                "{:.0}% used · {:.0}% left · resets {}",
+                                s.used_percent,
+                                s.remaining_percent(),
+                                reset
+                            ),
+                            Style::default().fg(theme.text_secondary),
+                        ),
+                    ]));
+                }
+                for cat in &rl.categories {
+                    if let Some(cp) = &cat.primary {
+                        let ch = cp.health();
+                        let label = cat.name.as_deref().unwrap_or(&cat.id);
+                        let slug = cat
+                            .model_slug
+                            .as_deref()
+                            .map(|m| format!(" ({m})"))
+                            .unwrap_or_default();
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "  • {label}{slug}: {:.0}% used / {:.0}% left",
+                                cp.used_percent,
+                                cp.remaining_percent()
+                            ),
+                            Style::default().fg(quota_color(ch, theme)),
+                        )));
+                    }
+                }
+                if let Some(ts) = rl.last_refreshed_at
+                    && let Some(dt) = DateTime::from_timestamp(ts, 0)
+                {
+                    let local: DateTime<Local> = dt.into();
+                    lines.push(Line::from(Span::styled(
+                        format!("Last refreshed: {}", local.format("%H:%M:%S")),
+                        Style::default().fg(theme.text_muted),
+                    )));
+                }
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "Quota: Unavailable (refresh or sign in to query Codex rate limits)",
+                    Style::default().fg(theme.text_muted),
+                )));
+            }
+            lines.push(Line::default());
+            push_btn(
+                &mut state.layout.settings_toggles,
+                &mut lines,
+                SettingsToggle::RefreshQuota,
+                " [r] Refresh Quota Now ",
+                Style::default()
+                    .bg(theme.accent_muted)
+                    .fg(theme.primary_hover)
+                    .add_modifier(Modifier::BOLD),
             );
             push_btn(
                 &mut state.layout.settings_toggles,
                 &mut lines,
-                SettingsToggle::ToggleMouse,
-                &mouse_lbl,
+                SettingsToggle::SignInBrowser,
+                " [1] Sign in with ChatGPT (Browser) ",
                 Style::default()
                     .bg(theme.surface_elevated)
                     .fg(theme.text_primary),
             );
+            push_btn(
+                &mut state.layout.settings_toggles,
+                &mut lines,
+                SettingsToggle::SignInDevice,
+                " [2] Sign in with Device Code ",
+                Style::default()
+                    .bg(theme.surface_elevated)
+                    .fg(theme.text_primary),
+            );
+            push_btn(
+                &mut state.layout.settings_toggles,
+                &mut lines,
+                SettingsToggle::SignOut,
+                " [l] Sign Out ",
+                Style::default().bg(theme.surface_elevated).fg(theme.error),
+            );
         }
-        SettingsCategory::Conversations => {
+        SettingsCategory::Context => {
+            let ctx = &state.context_usage;
+            let health = ctx.health();
+            let fg = quota_color(health, theme);
             lines.push(Line::from(format!(
-                "Stored conversations: {}",
-                state.conversations.len()
+                "Selected model: {}",
+                state.effective_model_display()
+            )));
+            if let (Some(max_t), Some(pct)) = (ctx.max_context_tokens, ctx.usage_percent()) {
+                let bar = progress_bar(pct, 18);
+                let rem = ctx.remaining_tokens().unwrap_or(0);
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{bar} "), Style::default().fg(fg)),
+                    Span::styled(
+                        format!(
+                            "{} / {} tokens ({:.1}% · {}) · {} remaining",
+                            ctx.used_tokens,
+                            max_t,
+                            pct,
+                            if ctx.is_exact { "exact" } else { "estimated" },
+                            rem
+                        ),
+                        Style::default().fg(theme.text_primary),
+                    ),
+                ]));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "Used: {} tokens ({}) · Model maximum capacity not advertised by runtime.",
+                        ctx.used_tokens,
+                        if ctx.is_exact { "exact" } else { "estimated" }
+                    ),
+                    Style::default().fg(theme.text_secondary),
+                )));
+            }
+            lines.push(Line::from(format!(
+                "Last turn breakdown: input={} · cached={} · output={} · reasoning={}",
+                ctx.input_tokens, ctx.cached_input_tokens, ctx.output_tokens, ctx.reasoning_tokens
             )));
             lines.push(Line::default());
             push_btn(
                 &mut state.layout.settings_toggles,
                 &mut lines,
-                SettingsToggle::ImportArchive,
-                " [i] Import Official ChatGPT ZIP Export ",
+                SettingsToggle::CompactContextNow,
+                " [c] Run DCP / Compact Active Thread Now ",
+                Style::default()
+                    .bg(theme.accent_muted)
+                    .fg(theme.primary_hover)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+        SettingsCategory::Dcp => {
+            let dcp = &state.config.dcp;
+            let cap_u64 = state
+                .active_model_context_window()
+                .and_then(|v| u64::try_from(v).ok());
+            let (eff_max, eff_min) = dcp.effective_thresholds(cap_u64);
+            let dcp_en = format!(" [d] DCP Enabled: {} ", dcp.enabled);
+            push_btn(
+                &mut state.layout.settings_toggles,
+                &mut lines,
+                SettingsToggle::ToggleDcpEnabled,
+                &dcp_en,
+                Style::default()
+                    .bg(theme.surface_elevated)
+                    .fg(if dcp.enabled {
+                        theme.success
+                    } else {
+                        theme.text_muted
+                    }),
+            );
+            let auto_c = format!(
+                " [a] Auto-compress at max threshold: {} ",
+                dcp.auto_compress
+            );
+            push_btn(
+                &mut state.layout.settings_toggles,
+                &mut lines,
+                SettingsToggle::ToggleDcpAutoCompress,
+                &auto_c,
+                Style::default()
+                    .bg(theme.surface_elevated)
+                    .fg(theme.text_primary),
+            );
+            let strat = format!(" [s] Strategy: {} ", dcp.strategy.label());
+            push_btn(
+                &mut state.layout.settings_toggles,
+                &mut lines,
+                SettingsToggle::CycleDcpStrategy,
+                &strat,
+                Style::default()
+                    .bg(theme.surface_elevated)
+                    .fg(theme.primary_hover),
+            );
+            let notif = format!(
+                " [n] Show compression notifications: {} ",
+                dcp.show_notifications
+            );
+            push_btn(
+                &mut state.layout.settings_toggles,
+                &mut lines,
+                SettingsToggle::ToggleDcpNotifications,
+                &notif,
+                Style::default()
+                    .bg(theme.surface_elevated)
+                    .fg(theme.text_primary),
+            );
+            lines.push(Line::default());
+            lines.push(Line::from(format!(
+                "Configured thresholds: max = {} (trigger) · min = {} (target) · turn protection = {}",
+                dcp.max_context_threshold, dcp.min_context_threshold, dcp.turn_protection
+            )));
+            if eff_max != dcp.max_context_threshold {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "Note: Effective thresholds clamped to model capacity: max={eff_max}, min={eff_min}"
+                    ),
+                    Style::default().fg(theme.warning),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "Note: Local DCP prunes redundant/error tool outputs; server compaction uses Codex thread/compact/start.",
+                Style::default().fg(theme.text_muted),
+            )));
+            lines.push(Line::default());
+            push_btn(
+                &mut state.layout.settings_toggles,
+                &mut lines,
+                SettingsToggle::EditDcpThresholds,
+                " [e] Edit Max / Min Thresholds ",
+                Style::default()
+                    .bg(theme.accent_muted)
+                    .fg(theme.primary_hover),
+            );
+            push_btn(
+                &mut state.layout.settings_toggles,
+                &mut lines,
+                SettingsToggle::CompactContextNow,
+                " [c] Compact / Prune Context Now ",
+                Style::default()
+                    .bg(theme.surface_elevated)
+                    .fg(theme.success),
+            );
+            push_btn(
+                &mut state.layout.settings_toggles,
+                &mut lines,
+                SettingsToggle::ResetDcpDefaults,
+                " [x] Reset DCP to Defaults (210000 / 150000) ",
+                Style::default()
+                    .bg(theme.surface_elevated)
+                    .fg(theme.warning),
+            );
+            if let Some(last) = state.dcp_engine.history.last() {
+                lines.push(Line::default());
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "Last event ({}): {} | pruned {} msgs | saved {:?}",
+                        last.strategy, last.note, last.pruned_messages, last.tokens_saved
+                    ),
+                    Style::default().fg(theme.info),
+                )));
+            }
+        }
+        SettingsCategory::Workspace => {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "Workspace name: ",
+                    Style::default().fg(theme.text_secondary),
+                ),
+                Span::styled(
+                    state.workspace.name.clone(),
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(format!(
+                "Directory: {}",
+                state.workspace.root.display()
+            )));
+            if let Some(branch) = &state.workspace.git_branch {
+                lines.push(Line::from(format!("Git branch: {branch}")));
+            }
+            lines.push(Line::default());
+            let mode_lbl = format!(
+                " [m] Execution mode: {} ",
+                state.config.workspace.execution_mode.label()
+            );
+            push_btn(
+                &mut state.layout.settings_toggles,
+                &mut lines,
+                SettingsToggle::CycleExecutionMode,
+                &mode_lbl,
+                Style::default()
+                    .bg(theme.accent_muted)
+                    .fg(theme.primary_hover)
+                    .add_modifier(Modifier::BOLD),
+            );
+            push_btn(
+                &mut state.layout.settings_toggles,
+                &mut lines,
+                SettingsToggle::ChangeWorkspace,
+                " [w] Change Active Workspace Directory ",
+                Style::default()
+                    .bg(theme.surface_elevated)
+                    .fg(theme.text_primary),
+            );
+        }
+        SettingsCategory::AgentPermissions => {
+            lines.push(Line::from(Span::styled(
+                "Backend-enforced permissions (protected ~/.config/chaty & DB are always locked):",
+                Style::default().fg(theme.text_muted),
+            )));
+            lines.push(Line::default());
+            let p = &state.config.workspace;
+            let entries = [
+                (
+                    SettingsToggle::CyclePermRead,
+                    " [1] Read workspace files: ",
+                    p.read_files,
+                ),
+                (
+                    SettingsToggle::CyclePermCreate,
+                    " [2] Create files & dirs: ",
+                    p.create_files,
+                ),
+                (
+                    SettingsToggle::CyclePermWrite,
+                    " [3] Write files: ",
+                    p.write_files,
+                ),
+                (
+                    SettingsToggle::CyclePermModify,
+                    " [4] Modify existing files: ",
+                    p.modify_files,
+                ),
+                (
+                    SettingsToggle::CyclePermCommands,
+                    " [5] Execute commands: ",
+                    p.execute_commands,
+                ),
+                (
+                    SettingsToggle::CyclePermExternal,
+                    " [6] External paths: ",
+                    p.external_paths,
+                ),
+                (
+                    SettingsToggle::CyclePermMcp,
+                    " [7] MCP tool execution: ",
+                    p.mcp_tools,
+                ),
+            ];
+            for (tog, prefix, lvl) in entries {
+                let lbl = format!("{prefix}{} ", lvl.label());
+                let fg = match lvl {
+                    crate::workspace::PermissionLevel::Deny => theme.error,
+                    crate::workspace::PermissionLevel::AskEveryTime => theme.warning,
+                    crate::workspace::PermissionLevel::AllowForSession => theme.info,
+                    crate::workspace::PermissionLevel::AllowForWorkspace => theme.success,
+                };
+                push_btn(
+                    &mut state.layout.settings_toggles,
+                    &mut lines,
+                    tog,
+                    &lbl,
+                    Style::default().bg(theme.surface_elevated).fg(fg),
+                );
+            }
+        }
+        SettingsCategory::Integrations => {
+            lines.push(Line::from(format!(
+                "MCP servers: {}",
+                state.mcp_servers.len()
+            )));
+            lines.push(Line::from(format!(
+                "Plugins active: {}",
+                state.plugins.iter().filter(|p| p.enabled).count()
+            )));
+            lines.push(Line::default());
+            push_btn(
+                &mut state.layout.settings_toggles,
+                &mut lines,
+                SettingsToggle::OpenIntegrations,
+                " [Enter] Open Integrations & MCP Manager ",
                 Style::default()
                     .bg(theme.accent_muted)
                     .fg(theme.primary_hover),
@@ -1962,35 +2725,42 @@ fn render_settings(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &T
                 state.config.clipboard.osc52_fallback
             )));
         }
-        SettingsCategory::Integrations => {
-            lines.push(Line::from(format!(
-                "MCP servers: {}",
-                state.mcp_servers.len()
-            )));
-            lines.push(Line::from(format!(
-                "Plugins active: {}",
-                state.plugins.iter().filter(|p| p.enabled).count()
-            )));
-            lines.push(Line::default());
+        SettingsCategory::KeyboardAndMouse => {
+            let mouse_lbl = format!(
+                " [m] Mouse support (clicks, wheel, code copy): {} ",
+                state.config.appearance.mouse_enabled
+            );
             push_btn(
                 &mut state.layout.settings_toggles,
                 &mut lines,
-                SettingsToggle::OpenIntegrations,
-                " [Enter] Open Integrations & MCP Manager ",
+                SettingsToggle::ToggleMouse,
+                &mouse_lbl,
                 Style::default()
-                    .bg(theme.accent_muted)
-                    .fg(theme.primary_hover),
+                    .bg(theme.surface_elevated)
+                    .fg(theme.text_primary),
             );
+            lines.push(Line::default());
+            lines.push(Line::from("Keybindings:"));
+            lines.push(Line::from(format!(
+                "  Palette: {}  |  Search: {}  |  New Chat: {}",
+                state.config.keybindings.command_palette,
+                state.config.keybindings.search,
+                state.config.keybindings.new_chat
+            )));
+            lines.push(Line::from(format!(
+                "  Model: {}  |  Theme: {}  |  Settings: {}",
+                state.config.keybindings.model_selector,
+                state.config.keybindings.theme_selector,
+                state.config.keybindings.settings
+            )));
         }
-        SettingsCategory::Security => {
-            lines.push(Line::from(format!(
-                "Approval policy: {}",
-                state.config.security.approval_policy
-            )));
-            lines.push(Line::from(format!(
-                "Sandbox mode: {}",
-                state.config.security.sandbox_mode
-            )));
+        SettingsCategory::Advanced => {
+            let (ap, sb) = state.workspace.codex_runtime_policy(
+                &state.config.workspace,
+                crate::workspace::ExecutionMode::Workspace,
+            );
+            lines.push(Line::from(format!("Codex approval policy: {ap}")));
+            lines.push(Line::from(format!("Codex sandbox mode: {sb}")));
             lines.push(Line::from(format!(
                 "Max import ZIP MB: {}",
                 state.config.security.max_import_archive_mb
@@ -1999,24 +2769,8 @@ fn render_settings(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &T
                 "Diagnostic logging (redacted): {}",
                 state.config.security.diagnostic_logging
             )));
-        }
-        SettingsCategory::General => {
-            for l in logo_lines(theme, detail_area.width, 6) {
-                lines.push(l);
-            }
-            lines.push(Line::default());
-            lines.push(Line::from(format!(
-                "Chaty version: {}",
-                env!("CARGO_PKG_VERSION")
-            )));
             lines.push(Line::from(
-                "Primary runtime: Official OpenAI Codex App Server",
-            ));
-            lines.push(Line::from(
-                "Config path: ~/.config/chaty/config.toml (0600)",
-            ));
-            lines.push(Line::from(
-                "Database path: ~/.local/share/chaty/chaty.db (0600)",
+                "No-paid-fallback guarantee: OPENAI_API_KEY stripped from Codex child env.",
             ));
         }
     }
@@ -2715,6 +3469,215 @@ fn render_modal(frame: &mut Frame, area: Rect, state: &mut UiState, modal: &Moda
                 )),
                 inner,
             );
+        }
+        Modal::MessageActions {
+            message_idx,
+            selected,
+        } => {
+            let Some(msg) = state.messages.get(*message_idx).cloned() else {
+                return;
+            };
+            let actions = message_actions_for(&msg);
+            let h = (actions.len() as u16 + 6)
+                .min(area.height.saturating_sub(2))
+                .max(8);
+            let popup = centered_rect(area.width.min(54), h, area);
+            state.layout.modal_area = Some(popup);
+            frame.render_widget(Clear, popup);
+            let role_name = match msg.role {
+                MessageRole::User => "User Message",
+                MessageRole::Assistant => "Assistant Message",
+                MessageRole::Tool => "Tool Activity",
+                MessageRole::System => "System Message",
+            };
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" {role_name} Actions "))
+                .border_style(Style::default().fg(theme.border_active))
+                .style(Style::default().bg(theme.surface_elevated));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(2),
+                    Constraint::Min(3),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+
+            let preview: String = msg
+                .content
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(chunks[0].width.saturating_sub(4) as usize)
+                .collect();
+            frame.render_widget(
+                Paragraph::new(format!(" \"{preview}\""))
+                    .style(Style::default().fg(theme.text_muted)),
+                chunks[0],
+            );
+
+            let items: Vec<ListItem> = actions
+                .iter()
+                .enumerate()
+                .take(chunks[1].height as usize)
+                .map(|(i, (_, label))| {
+                    state.layout.modal_items.push((
+                        i,
+                        Rect {
+                            x: chunks[1].x,
+                            y: chunks[1].y + i as u16,
+                            width: chunks[1].width,
+                            height: 1,
+                        },
+                    ));
+                    let sel = i == *selected;
+                    let prefix = if sel { " ▸ " } else { "   " };
+                    ListItem::new(format!("{prefix}{label}")).style(if sel {
+                        Style::default()
+                            .bg(theme.selection_background)
+                            .fg(theme.primary_hover)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                            .bg(theme.surface_elevated)
+                            .fg(theme.text_primary)
+                    })
+                })
+                .collect();
+            frame.render_widget(List::new(items), chunks[1]);
+            frame.render_widget(
+                Paragraph::new(" ↑/↓ Select · Enter Execute · Esc Close")
+                    .style(Style::default().fg(theme.text_muted)),
+                chunks[2],
+            );
+        }
+        Modal::MessageTextPreview {
+            message_idx,
+            scroll,
+        } => {
+            let Some(msg) = state.messages.get(*message_idx).cloned() else {
+                return;
+            };
+            let popup = centered_rect(area.width.min(84), area.height.min(26), area);
+            state.layout.modal_area = Some(popup);
+            frame.render_widget(Clear, popup);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title(" Message Text Inspector (Select / Scroll) ")
+                .border_style(Style::default().fg(theme.border_active))
+                .style(Style::default().bg(theme.surface_elevated));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(1)])
+                .split(inner);
+
+            frame.render_widget(
+                Paragraph::new(msg.raw_markdown.clone())
+                    .wrap(Wrap { trim: false })
+                    .scroll((*scroll as u16, 0))
+                    .style(Style::default().fg(theme.text_primary)),
+                chunks[0],
+            );
+            frame.render_widget(
+                Paragraph::new(" ↑/↓ Scroll · y Copy Plain · m Copy Markdown · Esc Close")
+                    .style(Style::default().fg(theme.text_muted)),
+                chunks[1],
+            );
+        }
+        Modal::ChangeWorkspace { path_input, error } => {
+            let popup = centered_rect(area.width.min(72), 10, area);
+            state.layout.modal_area = Some(popup);
+            frame.render_widget(Clear, popup);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title(" Change Active Workspace Directory ")
+                .border_style(Style::default().fg(theme.border_active))
+                .style(Style::default().bg(theme.surface_elevated));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+            let mut lines = vec![
+                Line::from(format!("Current: {}", state.workspace.root.display())),
+                Line::default(),
+                Line::from(Span::styled(
+                    format!(" > {path_input}"),
+                    Style::default().fg(theme.primary),
+                )),
+                Line::default(),
+            ];
+            if let Some(err) = error {
+                lines.push(Line::from(Span::styled(
+                    err.clone(),
+                    Style::default().fg(theme.error),
+                )));
+            } else {
+                lines.push(Line::from(
+                    "Enter to apply (resets session grants) · Esc to cancel",
+                ));
+            }
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+        Modal::DcpThresholdEdit {
+            max_input,
+            min_input,
+            active_field,
+            error,
+        } => {
+            let popup = centered_rect(area.width.min(68), 13, area);
+            state.layout.modal_area = Some(popup);
+            frame.render_widget(Clear, popup);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title(" Edit DCP Context Thresholds ")
+                .border_style(Style::default().fg(theme.border_active))
+                .style(Style::default().bg(theme.surface_elevated));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+            let max_p = if *active_field == 0 { "▶ " } else { "  " };
+            let min_p = if *active_field == 1 { "▶ " } else { "  " };
+            let cap_note = state
+                .active_model_context_window()
+                .map(|c| format!("Active model max capacity: {c} tokens"))
+                .unwrap_or_else(|| "Active model capacity: not advertised".to_string());
+            let mut lines = vec![
+                Line::from(cap_note),
+                Line::default(),
+                Line::from(Span::styled(
+                    format!("{max_p}Max context threshold (start DCP): {max_input}"),
+                    Style::default().fg(if *active_field == 0 {
+                        theme.primary
+                    } else {
+                        theme.text_primary
+                    }),
+                )),
+                Line::from(Span::styled(
+                    format!("{min_p}Min context threshold (target):    {min_input}"),
+                    Style::default().fg(if *active_field == 1 {
+                        theme.primary
+                    } else {
+                        theme.text_primary
+                    }),
+                )),
+                Line::default(),
+            ];
+            if let Some(err) = error {
+                lines.push(Line::from(Span::styled(
+                    err.clone(),
+                    Style::default().fg(theme.error),
+                )));
+            } else {
+                lines.push(Line::from(
+                    "Tab switch field · Enter save · Esc cancel (min < max)",
+                ));
+            }
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         }
     }
 }

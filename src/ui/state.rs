@@ -1,18 +1,21 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use ratatui::layout::Rect;
 
 use crate::clipboard::ClipboardDiagnostics;
 use crate::config::{AmoledAccent, AppConfig};
+use crate::dcp::DcpEngine;
 use crate::domain::{
-    AuthFlowState, CodeBlockEntry, ConnectionState, Conversation, Message, ModelInfo,
-    PendingApproval, RateLimitInfo, SearchHit, UsageLimitNotice,
+    AuthFlowState, CodeBlockEntry, ConnectionState, ContextUsageState, Conversation, Message,
+    MessageRole, ModelInfo, PendingApproval, RateLimitInfo, SearchHit, UsageLimitNotice,
 };
+use crate::markdown::extract_code_blocks;
 use crate::mcp::UnifiedMcpServer;
 use crate::plugins::InstalledPluginState;
 use crate::ui::anim::AnimationState;
 use crate::ui::composer::Composer;
+use crate::workspace::{TurnIntent, WorkspaceManager};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -40,38 +43,50 @@ pub enum SidebarFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsCategory {
-    Account,
-    Models,
-    Appearance,
-    Conversations,
-    Clipboard,
-    Integrations,
-    Security,
     General,
+    Appearance,
+    Models,
+    AccountAndQuota,
+    Context,
+    Dcp,
+    Workspace,
+    AgentPermissions,
+    Integrations,
+    Clipboard,
+    KeyboardAndMouse,
+    Advanced,
 }
 
 impl SettingsCategory {
     pub const ALL: &'static [SettingsCategory] = &[
-        Self::Account,
-        Self::Models,
-        Self::Appearance,
-        Self::Conversations,
-        Self::Clipboard,
-        Self::Integrations,
-        Self::Security,
         Self::General,
+        Self::Appearance,
+        Self::Models,
+        Self::AccountAndQuota,
+        Self::Context,
+        Self::Dcp,
+        Self::Workspace,
+        Self::AgentPermissions,
+        Self::Integrations,
+        Self::Clipboard,
+        Self::KeyboardAndMouse,
+        Self::Advanced,
     ];
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Account => "Account",
-            Self::Models => "Models",
-            Self::Appearance => "Appearance",
-            Self::Conversations => "Conversations",
-            Self::Clipboard => "Clipboard",
-            Self::Integrations => "Integrations",
-            Self::Security => "Security",
             Self::General => "General",
+            Self::Appearance => "Appearance",
+            Self::Models => "Models",
+            Self::AccountAndQuota => "Account & Quota",
+            Self::Context => "Context",
+            Self::Dcp => "DCP",
+            Self::Workspace => "Workspace",
+            Self::AgentPermissions => "Agent Permissions",
+            Self::Integrations => "MCP & Integrations",
+            Self::Clipboard => "Clipboard",
+            Self::KeyboardAndMouse => "Keyboard & Mouse",
+            Self::Advanced => "Advanced",
         }
     }
 }
@@ -132,6 +147,61 @@ pub enum Modal {
         conv_id: String,
         title_input: String,
     },
+    MessageActions {
+        message_idx: usize,
+        selected: usize,
+    },
+    MessageTextPreview {
+        message_idx: usize,
+        scroll: usize,
+    },
+    ChangeWorkspace {
+        path_input: String,
+        error: Option<String>,
+    },
+    DcpThresholdEdit {
+        max_input: String,
+        min_input: String,
+        active_field: usize,
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageActionKind {
+    CopyPlain,
+    CopyMarkdown,
+    CopyCodeBlock(usize),
+    ViewText,
+    ReuseInComposer,
+}
+
+pub fn message_actions_for(msg: &Message) -> Vec<(MessageActionKind, String)> {
+    let mut actions = vec![
+        (MessageActionKind::CopyPlain, "Copy message".to_string()),
+        (
+            MessageActionKind::CopyMarkdown,
+            "Copy as Markdown".to_string(),
+        ),
+    ];
+    let blocks = extract_code_blocks(&msg.id, &msg.raw_markdown);
+    for (idx, blk) in blocks.iter().enumerate() {
+        actions.push((
+            MessageActionKind::CopyCodeBlock(idx),
+            format!("Copy code block #{} ({})", idx + 1, blk.language),
+        ));
+    }
+    actions.push((
+        MessageActionKind::ViewText,
+        "Select / Inspect message text".to_string(),
+    ));
+    if msg.role == MessageRole::User {
+        actions.push((
+            MessageActionKind::ReuseInComposer,
+            "Copy into composer".to_string(),
+        ));
+    }
+    actions
 }
 
 #[derive(Debug, Clone)]
@@ -144,9 +214,13 @@ pub struct Toast {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteAction {
     NewChat,
+    RenameChat,
     Search,
     SelectModel,
     SelectTheme,
+    RefreshQuota,
+    CompactContext,
+    ToggleExecutionMode,
     CopyResponse,
     CopyMarkdown,
     CopyCodeBlock,
@@ -174,6 +248,11 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         action: PaletteAction::NewChat,
     },
     PaletteCommand {
+        label: "Rename Active Conversation",
+        shortcut: "",
+        action: PaletteAction::RenameChat,
+    },
+    PaletteCommand {
         label: "Search Conversations",
         shortcut: "Ctrl+P",
         action: PaletteAction::Search,
@@ -182,6 +261,21 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         label: "Select Model",
         shortcut: "Ctrl+M",
         action: PaletteAction::SelectModel,
+    },
+    PaletteCommand {
+        label: "Refresh Quota & Usage Limits",
+        shortcut: "",
+        action: PaletteAction::RefreshQuota,
+    },
+    PaletteCommand {
+        label: "Run DCP / Compact Context Now",
+        shortcut: "",
+        action: PaletteAction::CompactContext,
+    },
+    PaletteCommand {
+        label: "Cycle Agent Execution Mode (Auto / Answer / Workspace / Command)",
+        shortcut: "",
+        action: PaletteAction::ToggleExecutionMode,
     },
     PaletteCommand {
         label: "Change Theme",
@@ -255,11 +349,29 @@ pub enum SettingsToggle {
     SignInBrowser,
     SignInDevice,
     SignOut,
+    RefreshQuota,
     OpenModels,
     OpenThemes,
+    ToggleAutoNaming,
     ToggleSidebar,
     ToggleAnimations,
     ToggleMouse,
+    ToggleDcpEnabled,
+    ToggleDcpAutoCompress,
+    CycleDcpStrategy,
+    ToggleDcpNotifications,
+    EditDcpThresholds,
+    CompactContextNow,
+    ResetDcpDefaults,
+    ChangeWorkspace,
+    CycleExecutionMode,
+    CyclePermRead,
+    CyclePermCreate,
+    CyclePermWrite,
+    CyclePermModify,
+    CyclePermCommands,
+    CyclePermExternal,
+    CyclePermMcp,
     ImportArchive,
     OpenIntegrations,
     BackToMain,
@@ -270,6 +382,8 @@ pub struct UiLayoutAreas {
     pub top_bar_model: Option<Rect>,
     pub top_bar_account: Option<Rect>,
     pub top_bar_theme: Option<Rect>,
+    pub top_bar_quota: Option<Rect>,
+    pub top_bar_workspace: Option<Rect>,
 
     pub welcome_browser_btn: Option<Rect>,
     pub welcome_device_btn: Option<Rect>,
@@ -280,13 +394,14 @@ pub struct UiLayoutAreas {
     pub sidebar_new_chat_btn: Option<Rect>,
     pub sidebar_tabs: Vec<(SidebarFilter, Rect)>,
     pub sidebar_items: Vec<(usize, Rect)>,
+    pub sidebar_quota_area: Option<Rect>,
     pub sidebar_nav_integrations: Option<Rect>,
     pub sidebar_nav_settings: Option<Rect>,
     pub sidebar_nav_help: Option<Rect>,
 
     pub chat_area: Option<Rect>,
-    pub message_copy_plain: Vec<(usize, Rect)>,
-    pub message_copy_md: Vec<(usize, Rect)>,
+    pub context_bar_area: Option<Rect>,
+    pub message_rows: Vec<(usize, Rect)>,
     pub code_block_copy: Vec<(usize, Rect)>,
 
     pub composer_area: Option<Rect>,
@@ -335,6 +450,11 @@ pub struct UiState {
     pub models: Vec<ModelInfo>,
     pub model_load_error: Option<String>,
     pub selected_model: Option<String>,
+    pub context_usage: ContextUsageState,
+    pub dcp_engine: DcpEngine,
+    pub workspace: WorkspaceManager,
+    pub last_turn_intent: Option<TurnIntent>,
+    pub auto_naming_in_flight: HashSet<String>,
 
     pub conversations: Vec<Conversation>,
     pub active_conversation: Option<Conversation>,
@@ -392,6 +512,11 @@ impl UiState {
             models: Vec::new(),
             model_load_error: None,
             selected_model,
+            context_usage: ContextUsageState::default(),
+            dcp_engine: DcpEngine::default(),
+            workspace: WorkspaceManager::detect_startup(),
+            last_turn_intent: None,
+            auto_naming_in_flight: HashSet::new(),
             conversations: Vec::new(),
             active_conversation: None,
             messages: Vec::new(),
@@ -408,7 +533,7 @@ impl UiState {
             plugins: Vec::new(),
             integrations_tab: IntegrationsTab::McpServers,
             integrations_selected: 0,
-            settings_category: SettingsCategory::Account,
+            settings_category: SettingsCategory::General,
             settings_item_selected: 0,
             clipboard_diag,
             available_themes,
@@ -434,11 +559,47 @@ impl UiState {
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.set_toast_secs(msg, is_error, 4);
+    }
+
+    pub fn set_toast_secs(&mut self, msg: impl Into<String>, is_error: bool, secs: u64) {
         self.toast = Some(Toast {
             message: msg.into(),
             is_error,
-            expires_at: Instant::now() + std::time::Duration::from_secs(4),
+            expires_at: Instant::now() + std::time::Duration::from_secs(secs.max(1)),
         });
+    }
+
+    pub fn active_model_context_window(&self) -> Option<i64> {
+        let model_id = self.selected_model.as_deref();
+        if let Some(m) = model_id
+            && let Some(found) = self.models.iter().find(|x| x.model == m || x.id == m)
+            && found.context_window.is_some()
+        {
+            return found.context_window;
+        }
+        if let Some(def) = self.models.iter().find(|x| x.is_default)
+            && def.context_window.is_some()
+        {
+            return def.context_window;
+        }
+        self.context_usage.max_context_tokens
+    }
+
+    pub fn refresh_context_estimate(&mut self) {
+        let known_max = self.active_model_context_window();
+        if self.context_usage.is_exact {
+            self.context_usage.model_id = self.selected_model.clone();
+            if known_max.is_some() {
+                self.context_usage.max_context_tokens = known_max;
+            }
+            return;
+        }
+        self.context_usage = ContextUsageState::estimate_from_messages(
+            self.selected_model.clone(),
+            &self.messages,
+            known_max,
+        );
     }
 
     pub fn filtered_conversations(&self) -> Vec<&Conversation> {

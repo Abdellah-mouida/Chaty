@@ -18,14 +18,15 @@ use crate::codex::{
     CodexClient, CodexEvent, LoginStartResult, McpServerRuntimeStatus, find_codex_executable,
     parse_thread_item_to_message,
 };
-use crate::config::{AmoledAccent, AppConfig};
+use crate::config::{AmoledAccent, AppConfig, DcpConfig};
 use crate::domain::{
-    ApprovalChoice, ApprovalKind, AuthFlowState, AuthStatus, ConnectionState, Conversation,
-    ConversationSource, Message, MessageRole, ModelInfo, RateLimitInfo, UsageLimitNotice,
+    ApprovalChoice, ApprovalKind, AuthFlowState, AuthStatus, ConnectionState, ContextUsageState,
+    Conversation, ConversationSource, Message, MessageRole, ModelInfo, RateLimitInfo,
+    UsageLimitNotice, build_auto_title_prompt, sanitize_generated_title, should_auto_name,
 };
 use crate::errors::{ChatyError, Result};
 use crate::history::{ImportLimits, build_continuation_context, parse_chatgpt_export_zip};
-use crate::markdown::markdown_to_plain_text;
+use crate::markdown::{extract_code_blocks, markdown_to_plain_text};
 use crate::mcp::{
     LocalMcpServerConfig, McpConfigFile, McpTransportConfig, ServerApprovalMode, merge_mcp_view,
 };
@@ -33,11 +34,12 @@ use crate::plugins::PluginRegistry;
 use crate::security::{AppPaths, open_url_in_browser, validate_https_url};
 use crate::storage::Storage;
 use crate::theme::{ThemeManager, detect_color_depth};
-use crate::ui::state::{SettingsToggle, rect_contains};
+use crate::ui::state::{MessageActionKind, SettingsToggle, message_actions_for, rect_contains};
 use crate::ui::{
     IntegrationsTab, MainFocus, Modal, PaletteAction, Screen, SettingsCategory, SidebarFilter,
     UiState, render_app,
 };
+use crate::workspace::{AuthzDecision, WorkspaceAction, classify_turn_intent};
 
 #[derive(Debug)]
 pub enum InternalAction {
@@ -60,6 +62,14 @@ pub enum InternalAction {
     RateLimitsLoaded(Option<RateLimitInfo>),
     ThreadsLoaded(Vec<Conversation>),
     McpListLoaded(Vec<McpServerRuntimeStatus>),
+    AutoTitleThreadReady {
+        ephemeral_thread_id: String,
+        target_conv_id: String,
+    },
+    AutoTitleFallback {
+        target_conv_id: String,
+        title: String,
+    },
 }
 
 struct TerminalRestoreGuard {
@@ -94,6 +104,7 @@ pub struct AppRuntime {
     auth_poll_inflight: bool,
     last_auth_poll: Instant,
     mouse_captured: bool,
+    pending_title_threads: HashMap<String, (String, String)>,
 }
 
 impl AppRuntime {
@@ -135,6 +146,7 @@ impl AppRuntime {
             auth_poll_inflight: false,
             last_auth_poll: Instant::now(),
             mouse_captured: false,
+            pending_title_threads: HashMap::new(),
         })
     }
 
@@ -539,6 +551,7 @@ impl AppRuntime {
                     self.state.selected_model = Some(def.model.clone());
                 }
                 self.state.models = visible;
+                self.state.refresh_context_estimate();
             }
             InternalAction::ModelsLoaded(Err(err)) => {
                 self.state.anim.ops.loading_models = false;
@@ -548,7 +561,7 @@ impl AppRuntime {
                     .set_toast(format!("Model loading error: {err}"), true);
             }
             InternalAction::RateLimitsLoaded(rl) => {
-                self.state.rate_limits = rl;
+                self.apply_rate_limits(rl);
             }
             InternalAction::ThreadsLoaded(threads) => {
                 self.state.anim.ops.loading_history = false;
@@ -561,6 +574,21 @@ impl AppRuntime {
                 self.state.anim.ops.mcp_connecting = false;
                 self.runtime_mcp = list;
                 self.state.mcp_servers = merge_mcp_view(&self.mcp_cfg, &self.runtime_mcp);
+            }
+            InternalAction::AutoTitleThreadReady {
+                ephemeral_thread_id,
+                target_conv_id,
+            } => {
+                self.pending_title_threads
+                    .insert(ephemeral_thread_id, (target_conv_id, String::new()));
+            }
+            InternalAction::AutoTitleFallback {
+                target_conv_id,
+                title,
+            } => {
+                self.state.auto_naming_in_flight.remove(&target_conv_id);
+                self.apply_auto_generated_title(&target_conv_id, &title)
+                    .await;
             }
         }
     }
@@ -581,6 +609,21 @@ impl AppRuntime {
                         Modal::Search { query, .. } => query.push_str(&text),
                         Modal::RenameConversation { title_input, .. } => {
                             title_input.push_str(&text)
+                        }
+                        Modal::ChangeWorkspace { path_input, .. } => path_input.push_str(&text),
+                        Modal::DcpThresholdEdit {
+                            max_input,
+                            min_input,
+                            active_field,
+                            ..
+                        } => {
+                            let digits: String =
+                                text.chars().filter(|c| c.is_ascii_digit()).collect();
+                            if *active_field == 0 {
+                                max_input.push_str(&digits);
+                            } else {
+                                min_input.push_str(&digits);
+                            }
                         }
                         _ => {}
                     }
@@ -634,6 +677,29 @@ impl AppRuntime {
                         *selected = selected.saturating_sub(1);
                     } else {
                         *selected = selected.saturating_add(1);
+                    }
+                }
+                Modal::MessageActions {
+                    message_idx,
+                    selected,
+                } => {
+                    let count = self
+                        .state
+                        .messages
+                        .get(*message_idx)
+                        .map(|m| message_actions_for(m).len())
+                        .unwrap_or(0);
+                    if up {
+                        *selected = selected.saturating_sub(1);
+                    } else if *selected + 1 < count {
+                        *selected += 1;
+                    }
+                }
+                Modal::MessageTextPreview { scroll, .. } => {
+                    if up {
+                        *scroll = scroll.saturating_sub(3);
+                    } else {
+                        *scroll = scroll.saturating_add(3);
                     }
                 }
                 Modal::Search { hits, selected, .. } => {
@@ -761,7 +827,42 @@ impl AppRuntime {
                     .top_bar_account
                     .is_some_and(|r| rect_contains(r, col, row))
                 {
-                    self.state.settings_category = SettingsCategory::Account;
+                    self.state.settings_category = SettingsCategory::AccountAndQuota;
+                    self.state.screen = Screen::Settings;
+                    return;
+                }
+                if self
+                    .state
+                    .layout
+                    .top_bar_quota
+                    .is_some_and(|r| rect_contains(r, col, row))
+                    || self
+                        .state
+                        .layout
+                        .sidebar_quota_area
+                        .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    self.state.settings_category = SettingsCategory::AccountAndQuota;
+                    self.state.screen = Screen::Settings;
+                    return;
+                }
+                if self
+                    .state
+                    .layout
+                    .top_bar_workspace
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    self.state.settings_category = SettingsCategory::Workspace;
+                    self.state.screen = Screen::Settings;
+                    return;
+                }
+                if self
+                    .state
+                    .layout
+                    .context_bar_area
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    self.state.settings_category = SettingsCategory::Context;
                     self.state.screen = Screen::Settings;
                     return;
                 }
@@ -824,24 +925,18 @@ impl AppRuntime {
                     self.state.screen = Screen::Help;
                     return;
                 }
-                for (msg_idx, rect) in self.state.layout.message_copy_plain.clone() {
-                    if rect_contains(rect, col, row) {
-                        self.state.focused_message_idx = Some(msg_idx);
-                        self.copy_message_idx(msg_idx, false);
-                        return;
-                    }
-                }
-                for (msg_idx, rect) in self.state.layout.message_copy_md.clone() {
-                    if rect_contains(rect, col, row) {
-                        self.state.focused_message_idx = Some(msg_idx);
-                        self.copy_message_idx(msg_idx, true);
-                        return;
-                    }
-                }
                 for (b_idx, rect) in self.state.layout.code_block_copy.clone() {
                     if rect_contains(rect, col, row) {
                         self.state.focused_code_block_idx = Some(b_idx);
                         self.copy_code_block_idx(b_idx);
+                        return;
+                    }
+                }
+                for (msg_idx, rect) in self.state.layout.message_rows.clone() {
+                    if rect_contains(rect, col, row) {
+                        self.state.focused_message_idx = Some(msg_idx);
+                        self.state.focus = MainFocus::Messages;
+                        self.open_message_actions(msg_idx);
                         return;
                     }
                 }
@@ -1035,8 +1130,17 @@ impl AppRuntime {
                             self.state.config.selected_model = Some(m.model.clone());
                             let _ = self.state.config.save(&self.paths.config_file);
                             self.state.usage_limit_notice = None;
+                            self.state.refresh_context_estimate();
                             self.state
                                 .set_toast(format!("Selected model {}", m.display_name), false);
+                        }
+                    }
+                    Modal::MessageActions { message_idx, .. } => {
+                        if let Some(msg) = self.state.messages.get(message_idx) {
+                            let actions = message_actions_for(msg);
+                            if let Some((kind, _)) = actions.get(idx).cloned() {
+                                self.execute_message_action(message_idx, kind);
+                            }
                         }
                     }
                     Modal::ThemeSelector { .. } => {
@@ -1133,6 +1237,110 @@ impl AppRuntime {
                 } else {
                     Screen::Welcome
                 };
+            }
+            SettingsToggle::RefreshQuota => {
+                self.refresh_quota_now().await;
+            }
+            SettingsToggle::CompactContextNow => {
+                self.run_dcp_compaction(true).await;
+            }
+            SettingsToggle::ToggleDcpEnabled => {
+                self.state.config.dcp.enabled = !self.state.config.dcp.enabled;
+                let _ = self.state.config.save(&self.paths.config_file);
+                self.state.set_toast(
+                    format!(
+                        "DCP {}",
+                        if self.state.config.dcp.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        }
+                    ),
+                    false,
+                );
+            }
+            SettingsToggle::ToggleDcpAutoCompress => {
+                self.state.config.dcp.auto_compress = !self.state.config.dcp.auto_compress;
+                let _ = self.state.config.save(&self.paths.config_file);
+            }
+            SettingsToggle::CycleDcpStrategy => {
+                let next = self.state.config.dcp.strategy.next();
+                self.state.config.dcp.strategy = next;
+                let _ = self.state.config.save(&self.paths.config_file);
+                self.state
+                    .set_toast(format!("DCP strategy: {}", next.label()), false);
+            }
+            SettingsToggle::ToggleDcpNotifications => {
+                self.state.config.dcp.show_notifications =
+                    !self.state.config.dcp.show_notifications;
+                let _ = self.state.config.save(&self.paths.config_file);
+            }
+            SettingsToggle::EditDcpThresholds => {
+                self.state.modal = Some(Modal::DcpThresholdEdit {
+                    max_input: self.state.config.dcp.max_context_threshold.to_string(),
+                    min_input: self.state.config.dcp.min_context_threshold.to_string(),
+                    active_field: 0,
+                    error: None,
+                });
+            }
+            SettingsToggle::ResetDcpDefaults => {
+                self.state.config.dcp = DcpConfig::default();
+                let _ = self.state.config.save(&self.paths.config_file);
+                self.state
+                    .set_toast("DCP settings reset to defaults", false);
+            }
+            SettingsToggle::ChangeWorkspace => {
+                self.state.modal = Some(Modal::ChangeWorkspace {
+                    path_input: self.state.workspace.root.to_string_lossy().to_string(),
+                    error: None,
+                });
+            }
+            SettingsToggle::CycleExecutionMode => {
+                let next = self.state.config.workspace.execution_mode.next();
+                self.state.config.workspace.execution_mode = next;
+                let _ = self.state.config.save(&self.paths.config_file);
+                self.state
+                    .set_toast(format!("Execution mode: {}", next.label()), false);
+            }
+            SettingsToggle::CyclePermRead => {
+                let next = self.state.config.workspace.read_files.next();
+                self.state.config.workspace.read_files = next;
+                let _ = self.state.config.save(&self.paths.config_file);
+            }
+            SettingsToggle::CyclePermCreate => {
+                let next = self.state.config.workspace.create_files.next();
+                self.state.config.workspace.create_files = next;
+                let _ = self.state.config.save(&self.paths.config_file);
+            }
+            SettingsToggle::CyclePermWrite => {
+                let next = self.state.config.workspace.write_files.next();
+                self.state.config.workspace.write_files = next;
+                let _ = self.state.config.save(&self.paths.config_file);
+            }
+            SettingsToggle::CyclePermModify => {
+                let next = self.state.config.workspace.modify_files.next();
+                self.state.config.workspace.modify_files = next;
+                let _ = self.state.config.save(&self.paths.config_file);
+            }
+            SettingsToggle::CyclePermCommands => {
+                let next = self.state.config.workspace.execute_commands.next();
+                self.state.config.workspace.execute_commands = next;
+                let _ = self.state.config.save(&self.paths.config_file);
+            }
+            SettingsToggle::CyclePermExternal => {
+                let next = self.state.config.workspace.external_paths.next();
+                self.state.config.workspace.external_paths = next;
+                let _ = self.state.config.save(&self.paths.config_file);
+            }
+            SettingsToggle::CyclePermMcp => {
+                let next = self.state.config.workspace.mcp_tools.next();
+                self.state.config.workspace.mcp_tools = next;
+                let _ = self.state.config.save(&self.paths.config_file);
+            }
+            SettingsToggle::ToggleAutoNaming => {
+                self.state.config.auto_name_conversations =
+                    !self.state.config.auto_name_conversations;
+                let _ = self.state.config.save(&self.paths.config_file);
             }
         }
     }
@@ -1440,6 +1648,7 @@ impl AppRuntime {
                     KeyCode::Char('y') => self.copy_focused_or_latest(false),
                     KeyCode::Char('M') => self.copy_focused_or_latest(true),
                     KeyCode::Char('c') => self.copy_focused_code_block(),
+                    KeyCode::Enter | KeyCode::Char(' ') => self.open_message_actions(cur),
                     KeyCode::Char('[') => {
                         if !self.state.extracted_code_blocks.is_empty() {
                             let next = self
@@ -1652,21 +1861,34 @@ impl AppRuntime {
             KeyCode::Down | KeyCode::Char('j') => {
                 self.state.settings_category = all[(idx + 1).min(all.len() - 1)];
             }
-            KeyCode::Char('1') if self.state.settings_category == SettingsCategory::Account => {
+            KeyCode::Char('1')
+                if self.state.settings_category == SettingsCategory::AccountAndQuota =>
+            {
                 self.execute_settings_toggle(SettingsToggle::SignInBrowser)
                     .await;
             }
-            KeyCode::Char('2') if self.state.settings_category == SettingsCategory::Account => {
+            KeyCode::Char('2')
+                if self.state.settings_category == SettingsCategory::AccountAndQuota =>
+            {
                 self.execute_settings_toggle(SettingsToggle::SignInDevice)
                     .await;
             }
-            KeyCode::Char('l') if self.state.settings_category == SettingsCategory::Account => {
+            KeyCode::Char('l')
+                if self.state.settings_category == SettingsCategory::AccountAndQuota =>
+            {
                 self.logout().await;
             }
-            KeyCode::Char('i')
-                if self.state.settings_category == SettingsCategory::Conversations =>
+            KeyCode::Char('r')
+                if self.state.settings_category == SettingsCategory::AccountAndQuota =>
             {
+                self.refresh_quota_now().await;
+            }
+            KeyCode::Char('i') if self.state.settings_category == SettingsCategory::General => {
                 self.execute_settings_toggle(SettingsToggle::ImportArchive)
+                    .await;
+            }
+            KeyCode::Char('n') if self.state.settings_category == SettingsCategory::General => {
+                self.execute_settings_toggle(SettingsToggle::ToggleAutoNaming)
                     .await;
             }
             KeyCode::Char('1') if self.state.settings_category == SettingsCategory::Appearance => {
@@ -1693,6 +1915,104 @@ impl AppRuntime {
                 self.execute_settings_toggle(SettingsToggle::ToggleMouse)
                     .await;
             }
+            KeyCode::Char('c') if self.state.settings_category == SettingsCategory::Context => {
+                self.run_dcp_compaction(true).await;
+            }
+            KeyCode::Char('e') if self.state.settings_category == SettingsCategory::Dcp => {
+                self.execute_settings_toggle(SettingsToggle::ToggleDcpEnabled)
+                    .await;
+            }
+            KeyCode::Char('a') if self.state.settings_category == SettingsCategory::Dcp => {
+                self.execute_settings_toggle(SettingsToggle::ToggleDcpAutoCompress)
+                    .await;
+            }
+            KeyCode::Char('s') if self.state.settings_category == SettingsCategory::Dcp => {
+                self.execute_settings_toggle(SettingsToggle::CycleDcpStrategy)
+                    .await;
+            }
+            KeyCode::Char('t') if self.state.settings_category == SettingsCategory::Dcp => {
+                self.execute_settings_toggle(SettingsToggle::EditDcpThresholds)
+                    .await;
+            }
+            KeyCode::Char('n') if self.state.settings_category == SettingsCategory::Dcp => {
+                self.execute_settings_toggle(SettingsToggle::ToggleDcpNotifications)
+                    .await;
+            }
+            KeyCode::Char('x') if self.state.settings_category == SettingsCategory::Dcp => {
+                self.execute_settings_toggle(SettingsToggle::ResetDcpDefaults)
+                    .await;
+            }
+            KeyCode::Char('c') if self.state.settings_category == SettingsCategory::Dcp => {
+                self.run_dcp_compaction(true).await;
+            }
+            KeyCode::Char('w') if self.state.settings_category == SettingsCategory::Workspace => {
+                self.execute_settings_toggle(SettingsToggle::ChangeWorkspace)
+                    .await;
+            }
+            KeyCode::Char('m') if self.state.settings_category == SettingsCategory::Workspace => {
+                self.execute_settings_toggle(SettingsToggle::CycleExecutionMode)
+                    .await;
+            }
+            KeyCode::Char('1')
+                if matches!(
+                    self.state.settings_category,
+                    SettingsCategory::Workspace | SettingsCategory::AgentPermissions
+                ) =>
+            {
+                self.execute_settings_toggle(SettingsToggle::CyclePermRead)
+                    .await;
+            }
+            KeyCode::Char('2')
+                if matches!(
+                    self.state.settings_category,
+                    SettingsCategory::Workspace | SettingsCategory::AgentPermissions
+                ) =>
+            {
+                self.execute_settings_toggle(SettingsToggle::CyclePermCreate)
+                    .await;
+            }
+            KeyCode::Char('3')
+                if matches!(
+                    self.state.settings_category,
+                    SettingsCategory::Workspace | SettingsCategory::AgentPermissions
+                ) =>
+            {
+                self.execute_settings_toggle(SettingsToggle::CyclePermWrite)
+                    .await;
+            }
+            KeyCode::Char('4')
+                if matches!(
+                    self.state.settings_category,
+                    SettingsCategory::Workspace | SettingsCategory::AgentPermissions
+                ) =>
+            {
+                self.execute_settings_toggle(SettingsToggle::CyclePermModify)
+                    .await;
+            }
+            KeyCode::Char('5')
+                if matches!(
+                    self.state.settings_category,
+                    SettingsCategory::Workspace | SettingsCategory::AgentPermissions
+                ) =>
+            {
+                self.execute_settings_toggle(SettingsToggle::CyclePermCommands)
+                    .await;
+            }
+            KeyCode::Char('6')
+                if matches!(
+                    self.state.settings_category,
+                    SettingsCategory::Workspace | SettingsCategory::AgentPermissions
+                ) =>
+            {
+                self.execute_settings_toggle(SettingsToggle::CyclePermExternal)
+                    .await;
+            }
+            KeyCode::Char('7')
+                if self.state.settings_category == SettingsCategory::AgentPermissions =>
+            {
+                self.execute_settings_toggle(SettingsToggle::CyclePermMcp)
+                    .await;
+            }
             KeyCode::Enter => match self.state.settings_category {
                 SettingsCategory::Models => {
                     self.state.modal = Some(Modal::ModelSelector { selected: 0 });
@@ -1702,6 +2022,14 @@ impl AppRuntime {
                 }
                 SettingsCategory::Integrations => {
                     self.state.screen = Screen::Integrations;
+                }
+                SettingsCategory::Workspace => {
+                    self.execute_settings_toggle(SettingsToggle::ChangeWorkspace)
+                        .await;
+                }
+                SettingsCategory::Dcp => {
+                    self.execute_settings_toggle(SettingsToggle::EditDcpThresholds)
+                        .await;
                 }
                 _ => {}
             },
@@ -1768,6 +2096,7 @@ impl AppRuntime {
                         self.state.config.selected_model = Some(m.model.clone());
                         let _ = self.state.config.save(&self.paths.config_file);
                         self.state.usage_limit_notice = None;
+                        self.state.refresh_context_estimate();
                         self.state
                             .set_toast(format!("Selected model {}", m.display_name), false);
                     }
@@ -2207,7 +2536,9 @@ impl AppRuntime {
                 KeyCode::Enter => {
                     let clean = title_input.trim().to_string();
                     if !clean.is_empty() {
-                        let _ = self.storage.rename_conversation(&conv_id, &clean);
+                        let _ = self
+                            .storage
+                            .rename_conversation_with_flags(&conv_id, &clean, true, true);
                         if let Some(client) = &self.codex {
                             let _ = client.thread_name_set(&conv_id, &clean).await;
                         }
@@ -2216,6 +2547,7 @@ impl AppRuntime {
                             && active.id == conv_id
                         {
                             active.title = clean;
+                            active.title_manual = true;
                         }
                     }
                 }
@@ -2240,12 +2572,245 @@ impl AppRuntime {
                     });
                 }
             },
+            Modal::MessageActions {
+                message_idx,
+                mut selected,
+            } => {
+                let actions = self
+                    .state
+                    .messages
+                    .get(message_idx)
+                    .map(message_actions_for)
+                    .unwrap_or_default();
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        selected = selected.saturating_sub(1);
+                        self.state.modal = Some(Modal::MessageActions {
+                            message_idx,
+                            selected,
+                        });
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if selected + 1 < actions.len() {
+                            selected += 1;
+                        }
+                        self.state.modal = Some(Modal::MessageActions {
+                            message_idx,
+                            selected,
+                        });
+                    }
+                    KeyCode::Enter => {
+                        if let Some((kind, _)) = actions.get(selected).cloned() {
+                            self.execute_message_action(message_idx, kind);
+                        }
+                    }
+                    _ => {
+                        self.state.modal = Some(Modal::MessageActions {
+                            message_idx,
+                            selected,
+                        });
+                    }
+                }
+            }
+            Modal::MessageTextPreview {
+                message_idx,
+                mut scroll,
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {}
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.state.modal = Some(Modal::MessageTextPreview {
+                        message_idx,
+                        scroll,
+                    });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1);
+                    self.state.modal = Some(Modal::MessageTextPreview {
+                        message_idx,
+                        scroll,
+                    });
+                }
+                KeyCode::PageUp => {
+                    scroll = scroll.saturating_sub(10);
+                    self.state.modal = Some(Modal::MessageTextPreview {
+                        message_idx,
+                        scroll,
+                    });
+                }
+                KeyCode::PageDown => {
+                    scroll = scroll.saturating_add(10);
+                    self.state.modal = Some(Modal::MessageTextPreview {
+                        message_idx,
+                        scroll,
+                    });
+                }
+                KeyCode::Char('c') | KeyCode::Char('y') => {
+                    if let Some(msg) = self.state.messages.get(message_idx) {
+                        match self.clipboard.copy_text(&msg.raw_markdown) {
+                            Ok(_) => self.state.set_toast("✓ Message copied", false),
+                            Err(e) => self.state.set_toast(e.to_string(), true),
+                        }
+                    }
+                }
+                _ => {
+                    self.state.modal = Some(Modal::MessageTextPreview {
+                        message_idx,
+                        scroll,
+                    });
+                }
+            },
+            Modal::ChangeWorkspace { mut path_input, .. } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let expanded = expand_tilde(path_input.trim());
+                    match self
+                        .state
+                        .workspace
+                        .set_workspace(&PathBuf::from(&expanded))
+                    {
+                        Ok(()) => {
+                            self.state.set_toast(
+                                format!("Workspace: {}", self.state.workspace.root.display()),
+                                false,
+                            );
+                        }
+                        Err(e) => {
+                            self.state.modal = Some(Modal::ChangeWorkspace {
+                                path_input,
+                                error: Some(e.to_string()),
+                            });
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    path_input.pop();
+                    self.state.modal = Some(Modal::ChangeWorkspace {
+                        path_input,
+                        error: None,
+                    });
+                }
+                KeyCode::Char(c) => {
+                    path_input.push(c);
+                    self.state.modal = Some(Modal::ChangeWorkspace {
+                        path_input,
+                        error: None,
+                    });
+                }
+                _ => {
+                    self.state.modal = Some(Modal::ChangeWorkspace {
+                        path_input,
+                        error: None,
+                    });
+                }
+            },
+            Modal::DcpThresholdEdit {
+                mut max_input,
+                mut min_input,
+                mut active_field,
+                ..
+            } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Tab | KeyCode::Up | KeyCode::Down => {
+                    active_field = if active_field == 0 { 1 } else { 0 };
+                    self.state.modal = Some(Modal::DcpThresholdEdit {
+                        max_input,
+                        min_input,
+                        active_field,
+                        error: None,
+                    });
+                }
+                KeyCode::Enter => {
+                    let parsed_max = max_input.trim().parse::<u64>();
+                    let parsed_min = min_input.trim().parse::<u64>();
+                    match (parsed_max, parsed_min) {
+                        (Ok(max_v), Ok(min_v)) => {
+                            let mut next = self.state.config.dcp.clone();
+                            next.max_context_threshold = max_v;
+                            next.min_context_threshold = min_v;
+                            let cap = self
+                                .state
+                                .active_model_context_window()
+                                .and_then(|v| u64::try_from(v).ok());
+                            if let Err(e) = next.validate(cap) {
+                                self.state.modal = Some(Modal::DcpThresholdEdit {
+                                    max_input,
+                                    min_input,
+                                    active_field,
+                                    error: Some(e.to_string()),
+                                });
+                            } else {
+                                self.state.config.dcp = next;
+                                let _ = self.state.config.save(&self.paths.config_file);
+                                self.state.set_toast(
+                                    format!("DCP thresholds updated: {min_v} – {max_v}"),
+                                    false,
+                                );
+                            }
+                        }
+                        _ => {
+                            self.state.modal = Some(Modal::DcpThresholdEdit {
+                                max_input,
+                                min_input,
+                                active_field,
+                                error: Some("Enter valid positive integers.".into()),
+                            });
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    if active_field == 0 {
+                        max_input.pop();
+                    } else {
+                        min_input.pop();
+                    }
+                    self.state.modal = Some(Modal::DcpThresholdEdit {
+                        max_input,
+                        min_input,
+                        active_field,
+                        error: None,
+                    });
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() => {
+                    if active_field == 0 {
+                        max_input.push(c);
+                    } else {
+                        min_input.push(c);
+                    }
+                    self.state.modal = Some(Modal::DcpThresholdEdit {
+                        max_input,
+                        min_input,
+                        active_field,
+                        error: None,
+                    });
+                }
+                _ => {
+                    self.state.modal = Some(Modal::DcpThresholdEdit {
+                        max_input,
+                        min_input,
+                        active_field,
+                        error: None,
+                    });
+                }
+            },
         }
     }
 
     async fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
             PaletteAction::NewChat => self.new_chat().await,
+            PaletteAction::RenameChat => {
+                if let Some(conv) = &self.state.active_conversation {
+                    self.state.modal = Some(Modal::RenameConversation {
+                        conv_id: conv.id.clone(),
+                        title_input: conv.title.clone(),
+                    });
+                } else {
+                    self.state
+                        .set_toast("Open or start a conversation first to rename it.", true);
+                }
+            }
             PaletteAction::Search => {
                 self.state.modal = Some(Modal::Search {
                     query: String::new(),
@@ -2298,6 +2863,15 @@ impl AppRuntime {
             }
             PaletteAction::Integrations => self.state.screen = Screen::Integrations,
             PaletteAction::Settings => self.state.screen = Screen::Settings,
+            PaletteAction::RefreshQuota => self.refresh_quota_now().await,
+            PaletteAction::CompactContext => self.run_dcp_compaction(true).await,
+            PaletteAction::ToggleExecutionMode => {
+                let next = self.state.config.workspace.execution_mode.next();
+                self.state.config.workspace.execution_mode = next;
+                let _ = self.state.config.save(&self.paths.config_file);
+                self.state
+                    .set_toast(format!("Execution mode: {}", next.label()), false);
+            }
             PaletteAction::ToggleSidebar => {
                 self.state.sidebar_visible = !self.state.sidebar_visible;
             }
@@ -2398,10 +2972,13 @@ impl AppRuntime {
         self.state.streaming_turn_id = None;
         self.state.anim.ops.generating_response = false;
         self.state.anim.ops.sending_message = false;
+        self.state.anim.ops.compacting_context = false;
         self.state.usage_limit_notice = None;
         self.state.focused_message_idx = None;
         self.state.focused_code_block_idx = None;
         self.state.chat_scroll_from_bottom = 0;
+        self.state.context_usage = ContextUsageState::default();
+        self.state.refresh_context_estimate();
         self.state.focus = MainFocus::Composer;
     }
 
@@ -2413,6 +2990,8 @@ impl AppRuntime {
         self.state.focused_message_idx = None;
         self.state.focused_code_block_idx = None;
         self.state.chat_scroll_from_bottom = 0;
+        self.state.context_usage = ContextUsageState::default();
+        self.state.refresh_context_estimate();
 
         if source == ConversationSource::Native
             && let Some(client) = self.codex.as_ref()
@@ -2435,6 +3014,8 @@ impl AppRuntime {
             }
             self.state.active_conversation = Some(updated);
         }
+
+        self.state.refresh_context_estimate();
     }
 
     pub async fn send_user_message(&mut self, text: String) {
@@ -2508,9 +3089,25 @@ impl AppRuntime {
 
         self.state.anim.ops.sending_message = true;
 
-        let cwd = std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "/tmp".to_string());
+        let cwd = self.state.workspace.root.to_string_lossy().to_string();
+        let intent = classify_turn_intent(&text, &self.state.config.workspace);
+        self.state.last_turn_intent = Some(intent.clone());
+        let (effective_approval, effective_sandbox) = self
+            .state
+            .workspace
+            .codex_runtime_policy(&self.state.config.workspace, intent.mode);
+        let turn_payload =
+            if intent.include_workspace_context && self.state.active_conversation.is_none() {
+                format!(
+                    "{}\n\nUser request:\n{}",
+                    self.state
+                        .workspace
+                        .build_workspace_system_note(&self.state.config.workspace),
+                    text
+                )
+            } else {
+                text.clone()
+            };
 
         let conv = if let Some(c) = self.state.active_conversation.clone() {
             c
@@ -2519,19 +3116,24 @@ impl AppRuntime {
                 .thread_start(
                     self.state.selected_model.as_deref(),
                     &cwd,
-                    &self.state.config.security.approval_policy,
-                    &self.state.config.security.sandbox_mode,
+                    effective_approval,
+                    effective_sandbox,
                 )
                 .await
             {
                 Ok(mut c) => {
-                    c.title = text
+                    let preview: String = text
                         .lines()
                         .next()
                         .unwrap_or("New chat")
                         .chars()
-                        .take(60)
+                        .take(52)
                         .collect();
+                    c.title = if preview.trim().is_empty() {
+                        "New chat".to_string()
+                    } else {
+                        preview
+                    };
                     let _ = self.storage.upsert_conversation(&c);
                     let _ = client.thread_name_set(&c.id, &c.title).await;
                     self.state.active_conversation = Some(c.clone());
@@ -2574,9 +3176,9 @@ impl AppRuntime {
         match client
             .turn_start(
                 &conv.id,
-                &text,
+                &turn_payload,
                 self.state.selected_model.as_deref(),
-                Some(&self.state.config.security.approval_policy),
+                Some(effective_approval),
             )
             .await
         {
@@ -2585,6 +3187,7 @@ impl AppRuntime {
                 self.state.anim.ops.generating_response = true;
                 let _ = self.storage.upsert_message(&user_msg, &conv.title);
                 self.state.messages.push(user_msg);
+                self.state.refresh_context_estimate();
                 self.state.streaming_turn_id = Some(turn_id);
                 self.state.streaming_buffer.clear();
                 self.state.streaming_reasoning.clear();
@@ -2629,9 +3232,7 @@ impl AppRuntime {
             );
             return;
         };
-        let cwd = std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "/tmp".to_string());
+        let cwd = self.state.workspace.root.to_string_lossy().to_string();
 
         match client
             .thread_start(
@@ -2701,16 +3302,30 @@ impl AppRuntime {
 
     pub async fn handle_codex_event(&mut self, ev: CodexEvent) {
         match ev {
-            CodexEvent::TurnStarted { turn_id, .. } => {
-                self.state.streaming_turn_id = Some(turn_id);
-                self.state.anim.ops.sending_message = false;
-                self.state.anim.ops.generating_response = true;
+            CodexEvent::TurnStarted {
+                thread_id, turn_id, ..
+            } => {
+                if !self.pending_title_threads.contains_key(&thread_id) {
+                    self.state.streaming_turn_id = Some(turn_id);
+                    self.state.anim.ops.sending_message = false;
+                    self.state.anim.ops.generating_response = true;
+                }
             }
-            CodexEvent::AgentMessageDelta { delta, .. } => {
-                self.state.streaming_buffer.push_str(&delta);
+            CodexEvent::AgentMessageDelta {
+                thread_id, delta, ..
+            } => {
+                if let Some((_, buf)) = self.pending_title_threads.get_mut(&thread_id) {
+                    buf.push_str(&delta);
+                } else {
+                    self.state.streaming_buffer.push_str(&delta);
+                }
             }
-            CodexEvent::ReasoningDelta { delta, .. } => {
-                self.state.streaming_reasoning.push_str(&delta);
+            CodexEvent::ReasoningDelta {
+                thread_id, delta, ..
+            } => {
+                if !self.pending_title_threads.contains_key(&thread_id) {
+                    self.state.streaming_reasoning.push_str(&delta);
+                }
             }
             CodexEvent::ItemStarted { item, .. } => {
                 let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -2755,6 +3370,17 @@ impl AppRuntime {
                 error_message,
                 error_code,
             } => {
+                if let Some((target_conv_id, raw_title)) =
+                    self.pending_title_threads.remove(&thread_id)
+                {
+                    self.state.auto_naming_in_flight.remove(&target_conv_id);
+                    if let Some(clean) = sanitize_generated_title(&raw_title) {
+                        self.apply_auto_generated_title(&target_conv_id, &clean)
+                            .await;
+                    }
+                    return;
+                }
+
                 let text = std::mem::take(&mut self.state.streaming_buffer);
                 self.state.streaming_reasoning.clear();
                 self.state.streaming_turn_id = None;
@@ -2785,6 +3411,10 @@ impl AppRuntime {
                         .unwrap_or("Conversation");
                     let _ = self.storage.upsert_message(&msg, title);
                     self.state.messages.push(msg);
+
+                    if !self.state.context_usage.is_exact {
+                        self.state.refresh_context_estimate();
+                    }
                 }
 
                 if status == "failed"
@@ -2812,6 +3442,69 @@ impl AppRuntime {
                     } else {
                         self.state.set_toast(msg, true);
                     }
+                } else {
+                    self.spawn_refresh_quota();
+                    if self
+                        .state
+                        .dcp_engine
+                        .should_auto_trigger(&self.state.config.dcp, &self.state.context_usage)
+                    {
+                        self.run_dcp_compaction(false).await;
+                    }
+                    self.maybe_spawn_auto_naming(&thread_id).await;
+                }
+            }
+            CodexEvent::ThreadTokenUsageUpdated {
+                thread_id,
+                total_tokens,
+                last_total_tokens,
+                last_input_tokens,
+                last_output_tokens,
+                last_cached_input_tokens,
+                last_reasoning_tokens,
+                model_context_window,
+                ..
+            } => {
+                if self
+                    .state
+                    .active_conversation
+                    .as_ref()
+                    .is_some_and(|c| c.id == thread_id)
+                {
+                    let max_ctx =
+                        model_context_window.or_else(|| self.state.active_model_context_window());
+                    self.state.context_usage = ContextUsageState {
+                        model_id: self.state.selected_model.clone(),
+                        used_tokens: last_total_tokens,
+                        max_context_tokens: max_ctx,
+                        total_session_tokens: total_tokens,
+                        input_tokens: last_input_tokens,
+                        output_tokens: last_output_tokens,
+                        cached_input_tokens: last_cached_input_tokens,
+                        reasoning_tokens: last_reasoning_tokens,
+                        is_exact: true,
+                        last_updated_at: Some(Utc::now().timestamp()),
+                    };
+                    if self
+                        .state
+                        .dcp_engine
+                        .should_auto_trigger(&self.state.config.dcp, &self.state.context_usage)
+                    {
+                        self.run_dcp_compaction(false).await;
+                    }
+                }
+            }
+            CodexEvent::ContextCompacted { thread_id, .. } => {
+                self.state.anim.ops.compacting_context = false;
+                if self
+                    .state
+                    .active_conversation
+                    .as_ref()
+                    .is_some_and(|c| c.id == thread_id)
+                    && self.state.config.dcp.show_notifications
+                {
+                    self.state
+                        .set_toast("Context compacted by Codex App Server", false);
                 }
             }
             CodexEvent::AccountUpdated { status } => match status {
@@ -2881,7 +3574,7 @@ impl AppRuntime {
                 }
             }
             CodexEvent::RateLimitsUpdated { rate_limits } => {
-                self.state.rate_limits = Some(rate_limits);
+                self.apply_rate_limits(Some(rate_limits));
             }
             CodexEvent::McpStatusUpdated { .. } | CodexEvent::McpOAuthCompleted { .. } => {
                 if let Some(client) = &self.codex {
@@ -2894,12 +3587,81 @@ impl AppRuntime {
                 }
             }
             CodexEvent::ApprovalRequest(req) => {
-                self.state.modal = Some(Modal::Approval(req));
+                let policy_decision = match &req.kind {
+                    ApprovalKind::CommandExecution { command, cwd, .. } => {
+                        self.state.workspace.authorize(
+                            &self.state.config.workspace,
+                            WorkspaceAction::ExecuteCommand,
+                            cwd.as_deref().map(std::path::Path::new),
+                            command.as_deref(),
+                        )
+                    }
+                    ApprovalKind::FileChange { reason, .. } => self.state.workspace.authorize(
+                        &self.state.config.workspace,
+                        WorkspaceAction::ModifyFile,
+                        reason.as_deref().map(std::path::Path::new),
+                        None,
+                    ),
+                    ApprovalKind::Permissions { .. } => self.state.workspace.authorize(
+                        &self.state.config.workspace,
+                        WorkspaceAction::ExternalPath,
+                        None,
+                        None,
+                    ),
+                    ApprovalKind::McpElicitation { .. } | ApprovalKind::UserInput { .. } => {
+                        self.state.workspace.authorize(
+                            &self.state.config.workspace,
+                            WorkspaceAction::McpTool,
+                            None,
+                            None,
+                        )
+                    }
+                };
+                match policy_decision {
+                    AuthzDecision::Deny { reason } => {
+                        if let Some(client) = &self.codex {
+                            let _ = client
+                                .respond_approval(req.rpc_id, &req.kind, ApprovalChoice::Decline)
+                                .await;
+                        }
+                        let _ = self.storage.record_mcp_audit(
+                            "workspace",
+                            "policy_deny",
+                            "denied",
+                            &reason,
+                        );
+                        self.state.set_toast(reason, true);
+                    }
+                    AuthzDecision::Allow => {
+                        if let Some(client) = &self.codex {
+                            let _ = client
+                                .respond_approval(req.rpc_id, &req.kind, ApprovalChoice::AcceptOnce)
+                                .await;
+                        }
+                        let _ = self.storage.record_mcp_audit(
+                            "workspace",
+                            "policy_allow",
+                            "approved",
+                            "Allowed by workspace permission policy",
+                        );
+                    }
+                    AuthzDecision::RequireApproval { .. } => {
+                        self.state.modal = Some(Modal::Approval(req));
+                    }
+                }
             }
             CodexEvent::ThreadNameUpdated { thread_id, title } => {
                 if let Some(t) = title {
-                    let _ = self.storage.rename_conversation(&thread_id, &t);
-                    self.reload_conversations_from_db();
+                    let is_manual = self
+                        .storage
+                        .get_conversation(&thread_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| c.title_manual);
+                    if !is_manual {
+                        let _ = self.storage.rename_conversation(&thread_id, &t);
+                        self.reload_conversations_from_db();
+                    }
                 }
             }
             CodexEvent::Warning(w) => {
@@ -2962,12 +3724,15 @@ impl AppRuntime {
         };
 
         match self.clipboard.copy_text(&payload) {
-            Ok(provider) => {
-                let kind = if as_markdown { "Markdown" } else { "response" };
-                self.state
-                    .set_toast(format!("Copied {kind} to clipboard ({provider})"), false);
+            Ok(_) => {
+                let label = if as_markdown {
+                    "✓ Markdown copied"
+                } else {
+                    "✓ Message copied"
+                };
+                self.state.set_toast(label, false);
             }
-            Err(e) => self.state.set_toast(e.to_string(), true),
+            Err(e) => self.state.set_toast(format!("Copy failed: {e}"), true),
         }
     }
 
@@ -2985,15 +3750,289 @@ impl AppRuntime {
             return;
         };
         match self.clipboard.copy_text(&block.code) {
-            Ok(provider) => self.state.set_toast(
-                format!(
-                    "Copied code block #{} [{}] to clipboard ({provider})",
-                    block.block_index, block.language
-                ),
-                false,
-            ),
-            Err(e) => self.state.set_toast(e.to_string(), true),
+            Ok(_) => self
+                .state
+                .set_toast(format!("✓ Code copied ({})", block.language), false),
+            Err(e) => self.state.set_toast(format!("Copy failed: {e}"), true),
         }
+    }
+
+    fn open_message_actions(&mut self, msg_idx: usize) {
+        let Some(msg) = self.state.messages.get(msg_idx) else {
+            return;
+        };
+        if message_actions_for(msg).is_empty() {
+            return;
+        }
+        self.state.modal = Some(Modal::MessageActions {
+            message_idx: msg_idx,
+            selected: 0,
+        });
+    }
+
+    fn execute_message_action(&mut self, msg_idx: usize, kind: MessageActionKind) {
+        match kind {
+            MessageActionKind::CopyPlain => self.copy_message_idx(msg_idx, false),
+            MessageActionKind::CopyMarkdown => self.copy_message_idx(msg_idx, true),
+            MessageActionKind::CopyCodeBlock(block_idx) => {
+                let Some(msg) = self.state.messages.get(msg_idx) else {
+                    return;
+                };
+                let blocks = extract_code_blocks(&msg.id, &msg.raw_markdown);
+                let Some(block) = blocks.get(block_idx) else {
+                    self.state.set_toast("No code block found to copy", true);
+                    return;
+                };
+                match self.clipboard.copy_text(&block.code) {
+                    Ok(_) => self
+                        .state
+                        .set_toast(format!("✓ Code copied ({})", block.language), false),
+                    Err(e) => self.state.set_toast(format!("Copy failed: {e}"), true),
+                }
+            }
+            MessageActionKind::ViewText => {
+                if self.state.messages.get(msg_idx).is_some() {
+                    self.state.modal = Some(Modal::MessageTextPreview {
+                        message_idx: msg_idx,
+                        scroll: 0,
+                    });
+                }
+            }
+            MessageActionKind::ReuseInComposer => {
+                if let Some(msg) = self.state.messages.get(msg_idx) {
+                    self.state.composer.set_text(&msg.raw_markdown);
+                    self.state.focus = MainFocus::Composer;
+                    self.state.set_toast("Copied into composer", false);
+                }
+            }
+        }
+    }
+
+    fn apply_rate_limits(&mut self, rl: Option<RateLimitInfo>) {
+        if let Some(ref info) = rl {
+            let exhausted = info.ordinary_usage_allowed == Some(false)
+                || info.rate_limit_reached_type.is_some()
+                || info
+                    .primary
+                    .as_ref()
+                    .is_some_and(|p| p.used_percent >= 100.0);
+            if exhausted {
+                let model = self.state.effective_model_display();
+                let reset_at = info.primary.as_ref().and_then(|p| p.resets_at);
+                let kind = info.rate_limit_reached_type.clone();
+                let msg = format!(
+                    "Account allowance reached{}.",
+                    kind.as_deref()
+                        .map(|k| format!(" ({k})"))
+                        .unwrap_or_default()
+                );
+                self.state.usage_limit_notice = Some(UsageLimitNotice {
+                    model,
+                    message: msg,
+                    reset_at,
+                    rate_limit_type: kind,
+                });
+            } else {
+                self.state.usage_limit_notice = None;
+            }
+        }
+        self.state.rate_limits = rl;
+    }
+
+    async fn refresh_quota_now(&mut self) {
+        let Some(client) = self.codex.as_ref() else {
+            self.state
+                .set_toast("Runtime unavailable for quota check", true);
+            return;
+        };
+        match client.rate_limits_read().await {
+            Ok(rl) => {
+                self.apply_rate_limits(rl);
+                self.state.set_toast("Quota refreshed", false);
+            }
+            Err(e) => self
+                .state
+                .set_toast(format!("Quota check failed: {e}"), true),
+        }
+    }
+
+    fn spawn_refresh_quota(&self) {
+        let Some(client) = self.codex.clone() else {
+            return;
+        };
+        let tx = self.action_tx.clone();
+        tokio::spawn(async move {
+            let rl = client.rate_limits_read().await.ok().flatten();
+            let _ = tx.send(InternalAction::RateLimitsLoaded(rl));
+        });
+    }
+
+    async fn run_dcp_compaction(&mut self, manual: bool) {
+        if !self.state.config.dcp.enabled && !manual {
+            return;
+        }
+        let outcome = self.state.dcp_engine.analyze_and_prune(
+            &self.state.config.dcp,
+            &self.state.messages,
+            &self.state.context_usage,
+        );
+        if outcome.pruned_count > 0 {
+            self.state.messages = outcome.messages;
+        }
+
+        let mut server_compacted = false;
+        if outcome.should_call_server_compact
+            && let (Some(client), Some(conv)) =
+                (self.codex.as_ref(), self.state.active_conversation.as_ref())
+            && conv.source == ConversationSource::Native
+        {
+            self.state.anim.ops.compacting_context = true;
+            match client.thread_compact_start(&conv.id).await {
+                Ok(()) => server_compacted = true,
+                Err(_) => self.state.anim.ops.compacting_context = false,
+            }
+        }
+
+        if outcome.pruned_count > 0 || server_compacted {
+            let before_tokens = self.state.context_usage.used_tokens;
+            let after_est = outcome.est_tokens_saved.map(|s| (before_tokens - s).max(0));
+            let strategy = if server_compacted && outcome.pruned_count > 0 {
+                format!(
+                    "{} + server compact",
+                    self.state.config.dcp.strategy.label()
+                )
+            } else if server_compacted {
+                "server thread/compact/start".into()
+            } else {
+                self.state.config.dcp.strategy.label().into()
+            };
+            let note = format!(
+                "Pruned {} tool outputs{}",
+                outcome.pruned_count,
+                if server_compacted {
+                    " and requested Codex server compaction"
+                } else {
+                    ""
+                }
+            );
+            self.state.dcp_engine.record_event(
+                &strategy,
+                before_tokens,
+                after_est,
+                outcome.pruned_count,
+                server_compacted,
+                note,
+            );
+            if let Some(after) = after_est
+                && !self.state.context_usage.is_exact
+            {
+                self.state.context_usage.used_tokens = after;
+            }
+            if self.state.config.dcp.show_notifications {
+                self.state.set_toast(
+                    format!(
+                        "DCP: pruned {} tool items{}",
+                        outcome.pruned_count,
+                        if server_compacted {
+                            " + triggered compaction"
+                        } else {
+                            ""
+                        }
+                    ),
+                    false,
+                );
+            }
+        } else if manual {
+            self.state.set_toast(
+                "Context already clean — nothing eligible for DCP pruning.",
+                false,
+            );
+        }
+    }
+
+    async fn maybe_spawn_auto_naming(&mut self, thread_id: &str) {
+        if !self.state.config.auto_name_conversations {
+            return;
+        }
+        if self.state.auto_naming_in_flight.contains(thread_id) {
+            return;
+        }
+        let Some(conv) = self.state.active_conversation.as_ref() else {
+            return;
+        };
+        if conv.id != thread_id || !should_auto_name(conv, &self.state.messages) {
+            return;
+        }
+
+        let prompt = build_auto_title_prompt(&self.state.messages);
+        let target_conv_id = conv.id.clone();
+        self.state
+            .auto_naming_in_flight
+            .insert(target_conv_id.clone());
+
+        let Some(client) = self.codex.clone() else {
+            self.state.auto_naming_in_flight.remove(&target_conv_id);
+            return;
+        };
+        let model = self.state.selected_model.clone();
+        let cwd = self.state.workspace.root.to_string_lossy().to_string();
+        let fallback_title = self
+            .state
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::User)
+            .and_then(|m| sanitize_generated_title(&m.raw_markdown))
+            .unwrap_or_else(|| "Chat Session".into());
+        let tx = self.action_tx.clone();
+
+        tokio::spawn(async move {
+            match client.thread_start_ephemeral(model.as_deref(), &cwd).await {
+                Ok(eph) => {
+                    let _ = tx.send(InternalAction::AutoTitleThreadReady {
+                        ephemeral_thread_id: eph.id.clone(),
+                        target_conv_id: target_conv_id.clone(),
+                    });
+                    if client
+                        .turn_start(&eph.id, &prompt, model.as_deref(), Some("never"))
+                        .await
+                        .is_err()
+                    {
+                        let _ = tx.send(InternalAction::AutoTitleFallback {
+                            target_conv_id,
+                            title: fallback_title,
+                        });
+                    }
+                }
+                Err(_) => {
+                    let _ = tx.send(InternalAction::AutoTitleFallback {
+                        target_conv_id,
+                        title: fallback_title,
+                    });
+                }
+            }
+        });
+    }
+
+    async fn apply_auto_generated_title(&mut self, conv_id: &str, title: &str) {
+        if let Ok(Some(conv)) = self.storage.get_conversation(conv_id)
+            && (conv.title_manual || conv.auto_named)
+        {
+            return;
+        }
+        let _ = self
+            .storage
+            .rename_conversation_with_flags(conv_id, title, false, true);
+        if let Some(client) = &self.codex {
+            let _ = client.thread_name_set(conv_id, title).await;
+        }
+        if let Some(active) = &mut self.state.active_conversation
+            && active.id == conv_id
+            && !active.title_manual
+        {
+            active.title = title.to_string();
+            active.auto_named = true;
+        }
+        self.reload_conversations_from_db();
     }
 
     fn import_zip_path(&mut self, path_str: &str) -> Result<(usize, usize)> {

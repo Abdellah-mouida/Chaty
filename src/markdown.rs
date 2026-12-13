@@ -21,9 +21,17 @@ fn theme_set() -> &'static ThemeSet {
     TS.get_or_init(ThemeSet::load_defaults)
 }
 
+pub struct CodeBlockRenderMeta {
+    pub block_index: usize,
+    pub header_line_idx: usize,
+    pub copy_btn_col_start: usize,
+    pub copy_btn_col_end: usize,
+}
+
 pub struct RenderedMarkdown {
     pub lines: Vec<Line<'static>>,
     pub code_blocks: Vec<CodeBlockEntry>,
+    pub code_block_headers: Vec<CodeBlockRenderMeta>,
 }
 
 pub fn extract_code_blocks(message_id: &str, markdown: &str) -> Vec<CodeBlockEntry> {
@@ -132,6 +140,7 @@ pub fn render_markdown(
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut current_spans: Vec<Span<'static>> = Vec::new();
     let mut code_blocks = Vec::new();
+    let mut code_block_headers = Vec::new();
 
     let mut bold = false;
     let mut italic = false;
@@ -245,20 +254,79 @@ pub fn render_markdown(
                 };
                 let is_focused = focused_code_idx == Some(idx);
 
-                let header_style = if is_focused {
+                let block_w = max_w.max(24);
+                let left_text = format!(" ┌─ {lang_label} ");
+                let copy_label = if is_focused {
+                    " ⧉ Copy * "
+                } else {
+                    " ⧉ Copy "
+                };
+                let left_w = unicode_width::UnicodeWidthStr::width(left_text.as_str());
+                let copy_w = unicode_width::UnicodeWidthStr::width(copy_label);
+                let fill_w = block_w.saturating_sub(left_w + copy_w);
+                let fill_bar = "─".repeat(fill_w);
+
+                let border_fg = if is_focused {
+                    theme.primary
+                } else {
+                    theme.border
+                };
+                let copy_style = if is_focused {
                     Style::default()
                         .fg(theme.background)
                         .bg(theme.primary)
                         .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
-                        .fg(theme.text_secondary)
+                        .fg(theme.primary)
                         .bg(theme.surface_elevated)
+                        .add_modifier(Modifier::BOLD)
                 };
-                let badge = format!(" Code #{idx} [{lang_label}]  [Copy code] ",);
-                lines.push(Line::from(Span::styled(badge, header_style)));
 
-                render_highlighted_code(&clean_code, &lang_label, theme, depth, max_w, &mut lines);
+                let header_line_idx = lines.len();
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        left_text,
+                        Style::default()
+                            .fg(if is_focused {
+                                theme.primary
+                            } else {
+                                theme.text_secondary
+                            })
+                            .bg(theme.code_background)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        fill_bar,
+                        Style::default().fg(border_fg).bg(theme.code_background),
+                    ),
+                    Span::styled(copy_label, copy_style),
+                ]));
+
+                let copy_btn_col_start = left_w + fill_w;
+                let copy_btn_col_end = copy_btn_col_start + copy_w;
+                code_block_headers.push(CodeBlockRenderMeta {
+                    block_index: idx,
+                    header_line_idx,
+                    copy_btn_col_start,
+                    copy_btn_col_end,
+                });
+
+                render_highlighted_code(
+                    &clean_code,
+                    &lang_label,
+                    theme,
+                    depth,
+                    block_w,
+                    is_focused,
+                    &mut lines,
+                );
+
+                let bottom_bar = format!(" └{}", "─".repeat(block_w.saturating_sub(2)));
+                lines.push(Line::from(Span::styled(
+                    bottom_bar,
+                    Style::default().fg(border_fg).bg(theme.code_background),
+                )));
                 lines.push(Line::default());
 
                 code_blocks.push(CodeBlockEntry {
@@ -384,7 +452,11 @@ pub fn render_markdown(
         lines.pop();
     }
 
-    RenderedMarkdown { lines, code_blocks }
+    RenderedMarkdown {
+        lines,
+        code_blocks,
+        code_block_headers,
+    }
 }
 
 fn render_highlighted_code(
@@ -393,6 +465,7 @@ fn render_highlighted_code(
     theme: &Theme,
     depth: EffectiveColorDepth,
     max_width: usize,
+    focused: bool,
     out: &mut Vec<Line<'static>>,
 ) {
     let ss = syntax_set();
@@ -404,6 +477,7 @@ fn render_highlighted_code(
         .themes
         .get("base16-ocean.dark")
         .or_else(|| ts.themes.values().next());
+    let border_fg = if focused { theme.primary } else { theme.border };
 
     if let (Some(st), false) = (syn_theme, depth == EffectiveColorDepth::NoColor) {
         let mut h = HighlightLines::new(syn, st);
@@ -411,9 +485,10 @@ fn render_highlighted_code(
             let trimmed_nl = line.trim_end_matches(&['\n', '\r'][..]);
             if let Ok(ranges) = h.highlight_line(line, ss) {
                 let mut spans = vec![Span::styled(
-                    "  ",
-                    Style::default().bg(theme.code_background),
+                    " │ ",
+                    Style::default().fg(border_fg).bg(theme.code_background),
                 )];
+                let mut used_w = 3usize;
                 for (style, text) in ranges {
                     let clean = text.trim_end_matches(&['\n', '\r'][..]);
                     if clean.is_empty() {
@@ -425,15 +500,29 @@ fn render_highlighted_code(
                         }
                         _ => theme.text_primary,
                     };
+                    used_w += unicode_width::UnicodeWidthStr::width(clean);
                     spans.push(Span::styled(
                         clean.to_string(),
                         Style::default().fg(fg).bg(theme.code_background),
                     ));
                 }
+                if used_w < max_width {
+                    spans.push(Span::styled(
+                        " ".repeat(max_width - used_w),
+                        Style::default().bg(theme.code_background),
+                    ));
+                }
                 out.push(Line::from(spans));
             } else {
+                let text = format!(" │ {trimmed_nl}");
+                let w = unicode_width::UnicodeWidthStr::width(text.as_str());
+                let pad = if w < max_width {
+                    " ".repeat(max_width - w)
+                } else {
+                    String::new()
+                };
                 out.push(Line::from(Span::styled(
-                    format!("  {trimmed_nl}"),
+                    format!("{text}{pad}"),
                     Style::default()
                         .fg(theme.text_primary)
                         .bg(theme.code_background),
@@ -442,9 +531,16 @@ fn render_highlighted_code(
         }
     } else {
         for line in code.lines() {
-            let clipped: String = line.chars().take(max_width).collect();
+            let clipped: String = line.chars().take(max_width.saturating_sub(4)).collect();
+            let text = format!(" │ {clipped}");
+            let w = unicode_width::UnicodeWidthStr::width(text.as_str());
+            let pad = if w < max_width {
+                " ".repeat(max_width - w)
+            } else {
+                String::new()
+            };
             out.push(Line::from(Span::styled(
-                format!("  {clipped}"),
+                format!("{text}{pad}"),
                 Style::default()
                     .fg(theme.text_primary)
                     .bg(theme.code_background),
