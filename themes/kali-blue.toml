@@ -1,0 +1,28 @@
+name = "Chaty Kali Blue"
+
+[colors]
+background = "#070B12"
+surface = "#0D1420"
+surface_elevated = "#131D2E"
+surface_active = "#1B2A42"
+
+primary = "#367BF0"
+primary_hover = "#5C98FF"
+
+text_primary = "#EAF2FF"
+text_secondary = "#9AB0CC"
+text_muted = "#627894"
+
+border = "#1E2D45"
+border_active = "#367BF0"
+
+success = "#2ED573"
+warning = "#FFA502"
+error = "#FF4757"
+info = "#4DA6FF"
+
+user_message = "#132238"
+assistant_message = "#0D1420"
+
+code_background = "#0A101A"
+selection_background = "#1F3B64"

@@ -1,0 +1,28 @@
+name = "Dracula"
+
+[colors]
+background = "#1E1F29"
+surface = "#282A36"
+surface_elevated = "#313442"
+surface_active = "#44475A"
+
+primary = "#BD93F9"
+primary_hover = "#D2B4FF"
+
+text_primary = "#F8F8F2"
+text_secondary = "#BFBFBF"
+text_muted = "#6272A4"
+
+border = "#3E4154"
+border_active = "#BD93F9"
+
+success = "#50FA7B"
+warning = "#FFB86C"
+error = "#FF5555"
+info = "#8BE9FD"
+
+user_message = "#343746"
+assistant_message = "#282A36"
+
+code_background = "#21222C"
+selection_background = "#44475A"

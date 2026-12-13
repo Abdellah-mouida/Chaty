@@ -1,0 +1,30 @@
+name = "Chaty AMOLED"
+
+[colors]
+background = "#000000"
+surface = "#05070B"
+surface_elevated = "#11151D"
+surface_active = "#0A0D13"
+
+primary = "#3D8BFF"
+primary_hover = "#65A3FF"
+
+text_primary = "#F4F6FA"
+text_secondary = "#B4BDCB"
+text_muted = "#7A8599"
+
+border = "#202A38"
+border_subtle = "#111820"
+border_active = "#3D8BFF"
+
+success = "#35C98A"
+warning = "#F2B84B"
+error = "#F16B76"
+info = "#59A5FF"
+
+user_message = "#0A0D13"
+assistant_message = "#05070B"
+
+code_background = "#07090E"
+selection_background = "#182840"
+accent_muted = "#182840"

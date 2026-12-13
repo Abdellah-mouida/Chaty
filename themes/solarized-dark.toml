@@ -1,0 +1,28 @@
+name = "Solarized Dark"
+
+[colors]
+background = "#00212B"
+surface = "#002B36"
+surface_elevated = "#073642"
+surface_active = "#0E4250"
+
+primary = "#268BD2"
+primary_hover = "#2AA198"
+
+text_primary = "#EEE8D5"
+text_secondary = "#93A1A1"
+text_muted = "#657B83"
+
+border = "#09404F"
+border_active = "#268BD2"
+
+success = "#859900"
+warning = "#B58900"
+error = "#DC322F"
+info = "#2AA198"
+
+user_message = "#073642"
+assistant_message = "#002B36"
+
+code_background = "#001E26"
+selection_background = "#0E4250"

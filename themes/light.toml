@@ -1,0 +1,28 @@
+name = "Light"
+
+[colors]
+background = "#FFFFFF"
+surface = "#F7F8FA"
+surface_elevated = "#EDF0F5"
+surface_active = "#E2E7F0"
+
+primary = "#1A66E5"
+primary_hover = "#0F52C4"
+
+text_primary = "#141820"
+text_secondary = "#4B5565"
+text_muted = "#7C8698"
+
+border = "#D5DCE6"
+border_active = "#1A66E5"
+
+success = "#169B62"
+warning = "#C97D10"
+error = "#D93848"
+info = "#1A66E5"
+
+user_message = "#EAF1FC"
+assistant_message = "#F7F8FA"
+
+code_background = "#F1F4F9"
+selection_background = "#CFE0FC"

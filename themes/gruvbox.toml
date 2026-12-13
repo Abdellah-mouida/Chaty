@@ -1,0 +1,28 @@
+name = "Gruvbox Dark"
+
+[colors]
+background = "#1D2021"
+surface = "#282828"
+surface_elevated = "#32302F"
+surface_active = "#3C3836"
+
+primary = "#FABD2F"
+primary_hover = "#FE8019"
+
+text_primary = "#EBDBB2"
+text_secondary = "#D5C4A1"
+text_muted = "#928374"
+
+border = "#3C3836"
+border_active = "#FABD2F"
+
+success = "#B8BB26"
+warning = "#FABD2F"
+error = "#FB4934"
+info = "#83A598"
+
+user_message = "#32302F"
+assistant_message = "#282828"
+
+code_background = "#1D2021"
+selection_background = "#504945"

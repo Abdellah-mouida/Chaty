@@ -1,0 +1,28 @@
+name = "Nord"
+
+[colors]
+background = "#242933"
+surface = "#2E3440"
+surface_elevated = "#3B4252"
+surface_active = "#434C5E"
+
+primary = "#88C0D0"
+primary_hover = "#8FBCBB"
+
+text_primary = "#ECEFF4"
+text_secondary = "#D8DEE9"
+text_muted = "#7B88A1"
+
+border = "#3B4252"
+border_active = "#88C0D0"
+
+success = "#A3BE8C"
+warning = "#EBCB8B"
+error = "#BF616A"
+info = "#81A1C1"
+
+user_message = "#3B4252"
+assistant_message = "#2E3440"
+
+code_background = "#272C36"
+selection_background = "#4C566A"
