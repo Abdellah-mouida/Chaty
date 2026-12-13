@@ -15,7 +15,7 @@ fn config_roundtrip_and_defaults() {
     let mut cfg = AppConfig::load_or_default(&cfg_path).unwrap();
     assert_eq!(cfg.theme, "amoled");
     assert_eq!(cfg.appearance.amoled_accent, AmoledAccent::Blue);
-    assert!(cfg.appearance.mouse_enabled);
+    assert!(!cfg.appearance.mouse_enabled);
     assert_eq!(cfg.security.approval_policy, "untrusted");
     assert_eq!(cfg.security.sandbox_mode, "read-only");
 
@@ -39,7 +39,7 @@ fn themes_load_all_builtins_amoled_accents_and_degrade_cleanly() {
     let user_theme = dir.path().join("amoled.toml");
     let custom_raw = std::fs::read_to_string(&user_theme)
         .unwrap()
-        .replace("Chaty AMOLED", "My AMOLED");
+        .replace("Chaty Default", "My AMOLED");
     std::fs::write(&user_theme, custom_raw).unwrap();
     ThemeManager::seed_missing_builtins(dir.path()).unwrap();
     assert!(
@@ -68,9 +68,8 @@ fn themes_load_all_builtins_amoled_accents_and_degrade_cleanly() {
     primaries.dedup();
     assert_eq!(primaries.len(), 4);
 
-    // High Contrast should not use bright pure white borders
-    let hc = mgr.resolve("high-contrast", ColorMode::Truecolor);
-    assert_ne!(hc.border, Color::Rgb(255, 255, 255));
+    // Redundant High Contrast theme was removed
+    assert!(mgr.list().iter().all(|(id, _)| id != "high-contrast"));
 
     let no_color = mgr.resolve_with_accent("amoled", AmoledAccent::Pink, ColorMode::NoColor);
     assert_eq!(no_color.primary, Color::Reset);

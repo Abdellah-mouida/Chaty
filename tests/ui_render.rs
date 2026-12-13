@@ -193,6 +193,8 @@ fn ui_renders_welcome_logo_main_80x24_and_120x40_without_panics() {
 async fn mouse_clicks_scroll_drag_safety_resize_and_disabled_fallback() {
     let dir = tempdir().unwrap();
     let mut app = AppRuntime::bootstrap(test_paths(dir.path())).unwrap();
+    assert!(!app.state.config.appearance.mouse_enabled);
+    app.state.config.appearance.mouse_enabled = true;
     app.state.set_auth(AuthFlowState::Authenticated {
         email: Some("alex@example.com".into()),
         plan_type: Some("plus".into()),
@@ -301,21 +303,31 @@ async fn mouse_clicks_scroll_drag_safety_resize_and_disabled_fallback() {
     );
 
     // 6. Modal approval click
-    app.state.modal = Some(Modal::Approval(PendingApproval {
-        rpc_id: serde_json::json!(42),
-        thread_id: Some("t1".into()),
-        turn_id: Some("turn1".into()),
-        item_id: Some("i1".into()),
-        kind: ApprovalKind::CommandExecution {
-            command: Some("ls".into()),
-            cwd: Some("/tmp".into()),
-            reason: Some("inspect".into()),
+    app.state.modal = Some(Modal::Approval {
+        req: PendingApproval {
+            rpc_id: serde_json::json!(42),
+            thread_id: Some("t1".into()),
+            turn_id: Some("turn1".into()),
+            item_id: Some("i1".into()),
+            kind: ApprovalKind::CommandExecution {
+                command: Some("ls".into()),
+                cwd: Some("/tmp".into()),
+                reason: Some("inspect".into()),
+            },
         },
-    }));
+        selected: 2,
+    });
     small_term
         .draw(|f| render_app(f, &mut app.state, &theme, EffectiveColorDepth::Truecolor))
         .unwrap();
-    let cancel_btn = app.state.layout.modal_cancel_btn.unwrap();
+    let cancel_btn = app
+        .state
+        .layout
+        .modal_items
+        .iter()
+        .find(|(idx, _)| *idx == 3)
+        .expect("Cancel button rect in Approval modal")
+        .1;
     let (xd, xu) = mouse_click(cancel_btn.x + 1, cancel_btn.y);
     app.handle_mouse(xd).await;
     app.handle_mouse(xu).await;
