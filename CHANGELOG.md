@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.5.0] - 2026-12-14
+- **Consistent AMOLED Accents & Shortcut Styling:** All accent-driven UI (top bar model/workspace, quota/context/DCP/TODO indicators, sidebar selection, dialogs, buttons, loading states, and message actions) now derives from active theme tokens and updates immediately; quota health colors remain semantic. Added reusable bold-accent footer shortcuts with muted descriptions.
+- **Interactive Sidebar:** Mouse clicks and `Up`/`Down`/`Enter` select, highlight, and open existing conversations with synchronized active indicators, safe empty/loading handling, and no accidental new-thread creation.
+- **Real OpenCode Session Discovery & Safe Continuation:** Discovers current-workspace sessions from OpenCode SQLite storage (XDG/HOME conventions), shows title/id/project/updated time/message count under the `OC` sidebar tab, opens them read-only with ordered roles, timestamps, model/tool metadata and secret redaction, and continues only by creating a new Chaty/Codex thread with normal workspace permissions. Original OpenCode data is never modified.
+- **Workspace Path Display:** Top bar shows a themed folder icon plus the full absolute workspace path with intelligent middle ellipsis and resize-aware truncation; clicking it inspects/copies the full path.
+
 ## [0.4.0] - 2026-12-13
 - **Native Terminal Text Selection Default & Crash-Safe Restore:** Disabled Crossterm mouse capture by default (`Native Terminal Selection`) so users can drag-select and copy conversation text natively without modifier keys, added a **Settings → Keyboard & Mouse** toggle for **Chaty Mouse Controls**, and installed a panic/drop terminal restore hook.
 - **Top Bar, Message Spacing & Agent Attribution:** Unified the top bar background without text-sized box artifacts, added comfortable spacing and full-width background bands for user messages (`You` without model suffix), and updated agent attribution to `Agent · <model>` (replacing `Assistant` labels across the UI).
