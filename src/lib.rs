@@ -9,6 +9,7 @@ pub mod errors;
 pub mod history;
 pub mod markdown;
 pub mod mcp;
+pub mod opencode;
 pub mod plugins;
 pub mod security;
 pub mod storage;

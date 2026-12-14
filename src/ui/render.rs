@@ -876,53 +876,27 @@ fn render_context_bar(frame: &mut Frame, area: Rect, state: &mut UiState, theme:
     );
 }
 
+fn middle_ellipsis(text: &str, max: usize, keep_end: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    if max <= 1 {
+        return "…".to_string();
+    }
+    let end = keep_end.min(max.saturating_sub(3));
+    let start = max.saturating_sub(3 + end);
+    let mut out: String = chars[..start].iter().collect();
+    out.push('…');
+    out.extend(chars[chars.len() - end..].iter());
+    out
+}
+
 fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Theme) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(area);
-
-    let mut left_spans = vec![Span::raw("  ")];
-    left_spans.extend(compact_logo_spans(theme));
-
-    let ws_chip = format!("◫ {}", state.workspace.name);
-    let left_after_logo: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
-    state.layout.top_bar_workspace = Some(Rect {
-        x: rows[0].x + left_after_logo as u16 + 3,
-        y: rows[0].y,
-        width: ws_chip.chars().count() as u16,
-        height: 1,
-    });
-    left_spans.push(Span::styled(
-        " │ ",
-        Style::default().fg(theme.border_subtle),
-    ));
-    left_spans.push(Span::styled(
-        ws_chip,
-        Style::default().fg(theme.text_secondary),
-    ));
-
-    if let Some(conv) = &state.active_conversation {
-        if conv.source == ConversationSource::Imported {
-            left_spans.push(Span::styled(
-                " [IMPORTED · READ-ONLY]",
-                Style::default().fg(theme.warning),
-            ));
-        } else if conv.continued_from_id.is_some() {
-            left_spans.push(Span::styled(
-                " [CONTINUED]",
-                Style::default().fg(theme.info),
-            ));
-        }
-    }
-
-    let model_text = if state.anim.ops.loading_models {
-        format!("{} Loading models...", state.anim.braille())
-    } else if state.model_load_error.is_some() && state.models.is_empty() {
-        "⚠ Models unavailable".to_string()
-    } else {
-        state.effective_model_display()
-    };
 
     let (quota_text, quota_fg) = if let Some(rl) = &state.rate_limits {
         let h = rl.health();
@@ -936,6 +910,14 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Th
         }
     } else {
         ("Quota: --".to_string(), theme.text_muted)
+    };
+
+    let model_text = if state.anim.ops.loading_models {
+        format!("{} Loading models...", state.anim.braille())
+    } else if state.model_load_error.is_some() && state.models.is_empty() {
+        "⚠ Models unavailable".to_string()
+    } else {
+        state.effective_model_display()
     };
 
     let auth_badge = state.auth.status_badge();
@@ -966,16 +948,63 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Th
     let quota_chip = quota_text;
     let account_chip = format!("{auth_badge}: {auth_who}");
     let conn_chip = conn_label;
-
     let sep = " │ ";
     let sep_w = sep.chars().count();
-    let left_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
     let right_len = model_chip.chars().count()
         + quota_chip.chars().count()
         + account_chip.chars().count()
         + conn_chip.chars().count()
         + sep_w * 3
         + 2;
+
+    let mut left_spans = vec![Span::raw("  ")];
+    left_spans.extend(compact_logo_spans(theme));
+    let logo_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
+    let conv_badge = if let Some(conv) = &state.active_conversation {
+        if conv.source == ConversationSource::Imported {
+            Some((" [IMPORTED · READ-ONLY]", theme.warning))
+        } else if conv.continued_from_id.is_some() {
+            Some((" [CONTINUED]", theme.info))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let badge_len = conv_badge.map(|(s, _)| s.chars().count()).unwrap_or(0);
+    let sep_len = 3usize; // " │ "
+    let usable = (rows[0].width as usize)
+        .saturating_sub(logo_len + sep_len + badge_len + right_len + 2)
+        .min(96);
+    let ws_full = state.workspace.root.to_string_lossy().to_string();
+    let keep_end = state
+        .workspace
+        .name
+        .chars()
+        .count()
+        .min(usable.saturating_sub(6));
+    let ws_text = middle_ellipsis(&ws_full, usable.saturating_sub(2), keep_end);
+    let ws_chip_len = 2 + ws_text.chars().count();
+    state.layout.top_bar_workspace = Some(Rect {
+        x: rows[0].x + (logo_len + sep_len) as u16,
+        y: rows[0].y,
+        width: ws_chip_len as u16,
+        height: 1,
+    });
+    left_spans.push(Span::styled(
+        " │ ",
+        Style::default().fg(theme.border_subtle),
+    ));
+    left_spans.push(Span::styled("◫ ", Style::default().fg(theme.primary)));
+    left_spans.push(Span::styled(
+        ws_text,
+        Style::default().fg(theme.text_secondary),
+    ));
+    if let Some((badge, color)) = conv_badge {
+        left_spans.push(Span::styled(badge, Style::default().fg(color)));
+    }
+
+    let left_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
     let pad = (rows[0].width as usize).saturating_sub(left_len + right_len);
 
     let model_x = rows[0].x + (left_len + pad) as u16;
@@ -1012,7 +1041,7 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Th
             if state.model_load_error.is_some() && state.models.is_empty() {
                 theme.warning
             } else {
-                theme.text_primary
+                theme.primary
             },
         ),
     ));
@@ -1126,6 +1155,7 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Th
 
     let tabs_def = [
         (SidebarFilter::Recents, "Chat"),
+        (SidebarFilter::OpenCode, "OC"),
         (SidebarFilter::Imported, "Imp"),
         (SidebarFilter::Bookmarks, "★"),
         (SidebarFilter::Archived, "Arc"),
@@ -1161,67 +1191,133 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &Th
     }
     frame.render_widget(Paragraph::new(Line::from(tab_spans)), sections[1]);
 
-    let filtered: Vec<(String, String, bool, ConversationSource)> = state
-        .filtered_conversations()
-        .into_iter()
-        .take(sections[2].height as usize)
-        .map(|c| (c.id.clone(), c.title.clone(), c.bookmarked, c.source))
-        .collect();
-    let items: Vec<ListItem> = if state.anim.ops.loading_history && filtered.is_empty() {
-        vec![ListItem::new(Span::styled(
-            format!("  {} Loading history...", state.anim.braille()),
-            Style::default().fg(theme.primary),
-        ))]
-    } else if filtered.is_empty() {
-        vec![ListItem::new(Span::styled(
-            "  (no conversations)",
-            Style::default().fg(theme.text_muted),
-        ))]
+    let items: Vec<ListItem> = if state.sidebar_filter == SidebarFilter::OpenCode {
+        let sessions: Vec<_> = state.opencode_sessions.iter().collect();
+        if state.loading_opencode && sessions.is_empty() {
+            vec![ListItem::new(Span::styled(
+                format!("  {} Loading OpenCode sessions...", state.anim.braille()),
+                Style::default().fg(theme.primary),
+            ))]
+        } else if sessions.is_empty() {
+            vec![ListItem::new(Span::styled(
+                "  (no OpenCode sessions for this workspace)",
+                Style::default().fg(theme.text_muted),
+            ))]
+        } else {
+            sessions
+                .iter()
+                .take(sections[2].height as usize)
+                .enumerate()
+                .map(|(idx, s)| {
+                    state.layout.sidebar_items.push((
+                        idx,
+                        Rect {
+                            x: sections[2].x,
+                            y: sections[2].y + idx as u16,
+                            width: sections[2].width,
+                            height: 1,
+                        },
+                    ));
+                    let active_id = format!("opencode:{}", s.id);
+                    let is_active = state
+                        .active_conversation
+                        .as_ref()
+                        .is_some_and(|a| a.id == active_id);
+                    let is_sel = state.focus == MainFocus::Sidebar && idx == state.sidebar_selected;
+                    let prefix = if is_active { "▸ " } else { "OC " };
+                    let max = sections[2].width.saturating_sub(4) as usize;
+                    let title: String = s.title.chars().take(max).collect();
+                    let style = if is_sel {
+                        Style::default()
+                            .bg(theme.selection_background)
+                            .fg(theme.text_primary)
+                            .add_modifier(Modifier::BOLD)
+                    } else if is_active {
+                        Style::default()
+                            .bg(theme.surface_active)
+                            .fg(theme.primary)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text_secondary)
+                    };
+                    ListItem::new(format!("{prefix}{title}")).style(style)
+                })
+                .collect()
+        }
     } else {
-        filtered
-            .iter()
-            .enumerate()
-            .map(|(idx, (id, title_full, bookmarked, source))| {
-                state.layout.sidebar_items.push((
-                    idx,
-                    Rect {
-                        x: sections[2].x,
-                        y: sections[2].y + idx as u16,
-                        width: sections[2].width,
-                        height: 1,
-                    },
-                ));
-                let is_active = state
-                    .active_conversation
-                    .as_ref()
-                    .is_some_and(|a| a.id == *id);
-                let is_sel = state.focus == MainFocus::Sidebar && idx == state.sidebar_selected;
-                let prefix = if *bookmarked {
-                    "★ "
-                } else if *source == ConversationSource::Imported {
-                    "⇄ "
-                } else if is_active {
-                    "▸ "
-                } else {
-                    "  "
-                };
-                let title: String = title_full.chars().take(19).collect();
-                let style = if is_sel {
-                    Style::default()
-                        .bg(theme.selection_background)
-                        .fg(theme.text_primary)
-                        .add_modifier(Modifier::BOLD)
-                } else if is_active {
-                    Style::default()
-                        .bg(theme.surface_active)
-                        .fg(theme.primary)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(theme.text_secondary)
-                };
-                ListItem::new(format!("{prefix}{title}")).style(style)
+        let filtered: Vec<(String, String, bool, ConversationSource, Option<String>)> = state
+            .filtered_conversations()
+            .into_iter()
+            .take(sections[2].height as usize)
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    c.title.clone(),
+                    c.bookmarked,
+                    c.source,
+                    c.provider.clone(),
+                )
             })
-            .collect()
+            .collect();
+        if state.anim.ops.loading_history && filtered.is_empty() {
+            vec![ListItem::new(Span::styled(
+                format!("  {} Loading history...", state.anim.braille()),
+                Style::default().fg(theme.primary),
+            ))]
+        } else if filtered.is_empty() {
+            vec![ListItem::new(Span::styled(
+                "  (no conversations)",
+                Style::default().fg(theme.text_muted),
+            ))]
+        } else {
+            filtered
+                .iter()
+                .enumerate()
+                .map(|(idx, (id, title_full, bookmarked, source, provider))| {
+                    state.layout.sidebar_items.push((
+                        idx,
+                        Rect {
+                            x: sections[2].x,
+                            y: sections[2].y + idx as u16,
+                            width: sections[2].width,
+                            height: 1,
+                        },
+                    ));
+                    let is_active = state
+                        .active_conversation
+                        .as_ref()
+                        .is_some_and(|a| a.id == *id);
+                    let is_sel = state.focus == MainFocus::Sidebar && idx == state.sidebar_selected;
+                    let prefix = if *bookmarked {
+                        "★ "
+                    } else if provider.as_deref() == Some("opencode") {
+                        "OC "
+                    } else if *source == ConversationSource::Imported {
+                        "⇄ "
+                    } else if is_active {
+                        "▸ "
+                    } else {
+                        "  "
+                    };
+                    let max = sections[2].width.saturating_sub(3) as usize;
+                    let title: String = title_full.chars().take(max).collect();
+                    let style = if is_sel {
+                        Style::default()
+                            .bg(theme.selection_background)
+                            .fg(theme.text_primary)
+                            .add_modifier(Modifier::BOLD)
+                    } else if is_active {
+                        Style::default()
+                            .bg(theme.surface_active)
+                            .fg(theme.primary)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text_secondary)
+                    };
+                    ListItem::new(format!("{prefix}{title}")).style(style)
+                })
+                .collect()
+        }
     };
 
     frame.render_widget(List::new(items), sections[2]);
@@ -2001,25 +2097,70 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &mut UiState, theme: &T
     }
 }
 
+fn push_shortcut_hint<'a>(spans: &mut Vec<Span<'a>>, key: &'a str, desc: &'a str, theme: &Theme) {
+    spans.push(Span::styled(
+        key,
+        Style::default()
+            .fg(theme.primary)
+            .add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(
+        desc,
+        Style::default().fg(theme.text_secondary),
+    ));
+}
+
 fn render_footer(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
-    let hint = if state.activity.is_active() || state.streaming_turn_id.is_some() {
-        "  Esc / Ctrl+X / /cancel Stop Active Task  Ctrl+K Commands  Ctrl+P Search  Ctrl+B Sidebar"
+    let mut spans: Vec<Span<'static>> = vec![Span::raw("  ")];
+    if state.activity.is_active() || state.streaming_turn_id.is_some() {
+        push_shortcut_hint(&mut spans, "Esc", " Stop  ", theme);
+        push_shortcut_hint(&mut spans, "Ctrl+X", " Stop  ", theme);
+        push_shortcut_hint(&mut spans, "/cancel", " Stop Task  ", theme);
+        push_shortcut_hint(&mut spans, "Ctrl+K", " Commands  ", theme);
+        push_shortcut_hint(&mut spans, "Ctrl+P", " Search  ", theme);
+        push_shortcut_hint(&mut spans, "Ctrl+B", " Sidebar", theme);
     } else {
         match state.focus {
             MainFocus::Composer => {
-                "  / Slash Commands  Ctrl+K Palette  Ctrl+P Search  Enter Send  Shift+Enter Newline  Ctrl+B Sidebar"
+                push_shortcut_hint(&mut spans, "/", " Commands  ", theme);
+                push_shortcut_hint(&mut spans, "Ctrl+K", " Palette  ", theme);
+                push_shortcut_hint(&mut spans, "Ctrl+P", " Search  ", theme);
+                push_shortcut_hint(&mut spans, "Enter", " Send  ", theme);
+                push_shortcut_hint(&mut spans, "Shift+Enter", " Newline  ", theme);
+                push_shortcut_hint(&mut spans, "Ctrl+B", " Sidebar  ", theme);
+                push_shortcut_hint(&mut spans, "Ctrl+N", " New Chat", theme);
+            }
+            MainFocus::Sidebar if state.sidebar_filter == SidebarFilter::OpenCode => {
+                push_shortcut_hint(&mut spans, "↑/↓", " Navigate  ", theme);
+                push_shortcut_hint(&mut spans, "Enter", " Open  ", theme);
+                push_shortcut_hint(&mut spans, "c", " Continue  ", theme);
+                push_shortcut_hint(&mut spans, "i", " Info  ", theme);
+                push_shortcut_hint(&mut spans, "F", " Refresh  ", theme);
+                push_shortcut_hint(&mut spans, "Tab", " Composer", theme);
             }
             MainFocus::Sidebar => {
-                "  ↑/↓ Open  b Bookmark  r Rename  a Archive  d Delete  Tab Composer  Ctrl+K Palette"
+                push_shortcut_hint(&mut spans, "↑/↓", " Navigate  ", theme);
+                push_shortcut_hint(&mut spans, "Enter", " Open  ", theme);
+                push_shortcut_hint(&mut spans, "b", " Bookmark  ", theme);
+                push_shortcut_hint(&mut spans, "r", " Rename  ", theme);
+                push_shortcut_hint(&mut spans, "a", " Archive  ", theme);
+                push_shortcut_hint(&mut spans, "Tab", " Composer  ", theme);
+                push_shortcut_hint(&mut spans, "Ctrl+K", " Palette", theme);
             }
             MainFocus::Messages => {
-                "  ↑/↓ Select Msg  Enter Actions  y Copy  M Copy MD  c Copy Code  [/] Next Code  Tab Composer"
+                push_shortcut_hint(&mut spans, "↑/↓", " Select  ", theme);
+                push_shortcut_hint(&mut spans, "Enter", " Actions  ", theme);
+                push_shortcut_hint(&mut spans, "y", " Copy  ", theme);
+                push_shortcut_hint(&mut spans, "M", " Copy MD  ", theme);
+                push_shortcut_hint(&mut spans, "c", " Copy Code  ", theme);
+                push_shortcut_hint(&mut spans, "Tab", " Composer  ", theme);
+                push_shortcut_hint(&mut spans, "Ctrl+K", " Palette", theme);
             }
         }
-    };
+    }
 
     frame.render_widget(
-        Paragraph::new(hint).style(Style::default().bg(theme.surface).fg(theme.text_muted)),
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.surface)),
         area,
     );
 }

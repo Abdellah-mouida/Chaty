@@ -68,6 +68,19 @@ pub enum InternalAction {
     ModelsLoaded(std::result::Result<Vec<ModelInfo>, String>),
     RateLimitsLoaded(Option<RateLimitInfo>),
     ThreadsLoaded(Vec<Conversation>),
+    OpenCodeSessionsLoaded(
+        std::result::Result<
+            (
+                Vec<crate::opencode::OpenCodeSession>,
+                HashMap<String, usize>,
+            ),
+            String,
+        >,
+    ),
+    OpenCodeSessionOpened {
+        session: crate::opencode::OpenCodeSession,
+        result: std::result::Result<Vec<Message>, String>,
+    },
     McpListLoaded(Vec<McpServerRuntimeStatus>),
     AutoTitleThreadReady {
         ephemeral_thread_id: String,
@@ -158,6 +171,11 @@ impl AppRuntime {
 
         let mut state = UiState::new(config, clipboard.diagnostics(), theme_mgr.list());
         state.conversations = conversations;
+        if let Ok(sessions) =
+            crate::opencode::discover_sessions_for_workspace(&state.workspace.root)
+        {
+            state.opencode_sessions = sessions;
+        }
         state.accounts = accounts;
         state.active_account_id = active_account_id;
         state.mcp_servers = merge_mcp_view(&mcp_cfg, &[]);
@@ -629,6 +647,56 @@ impl AppRuntime {
                 }
                 self.reload_conversations_from_db();
             }
+            InternalAction::OpenCodeSessionsLoaded(Ok((sessions, counts))) => {
+                self.state.loading_opencode = false;
+                self.state.opencode_sessions = sessions;
+                self.state.opencode_message_counts = counts;
+                self.state.set_toast(
+                    format!(
+                        "OpenCode: {} session(s) for this workspace",
+                        self.state.opencode_sessions.len()
+                    ),
+                    false,
+                );
+            }
+            InternalAction::OpenCodeSessionsLoaded(Err(e)) => {
+                self.state.loading_opencode = false;
+                self.state
+                    .set_toast(format!("OpenCode discovery failed: {e}"), true);
+            }
+            InternalAction::OpenCodeSessionOpened { session, result } => {
+                self.state.loading_opencode = false;
+                match result {
+                    Ok(messages) => {
+                        let conv =
+                            crate::opencode::session_to_conversation(&session, messages.len());
+                        let title = conv.title.clone();
+                        let _ = self.storage.upsert_conversation(&conv);
+                        for m in &messages {
+                            let _ = self.storage.upsert_message(m, &title);
+                        }
+                        self.state.active_conversation = Some(conv);
+                        self.state.messages = messages;
+                        self.state.chat_scroll_from_bottom = 0;
+                        self.state.focused_message_idx = self.state.messages.len().checked_sub(1);
+                        self.state.focused_code_block_idx = None;
+                        self.state.todos.clear();
+                        self.state.active_command_output.clear();
+                        self.state.streaming_buffer.clear();
+                        self.state.streaming_reasoning.clear();
+                        self.state.streaming_turn_id = None;
+                        self.state.dcp_engine = crate::dcp::DcpEngine::default();
+                        self.state.refresh_context_estimate();
+                        self.state.set_toast(
+                            "Opened OpenCode session (read-only). Continue to start a Chaty thread.",
+                            false,
+                        );
+                    }
+                    Err(e) => self
+                        .state
+                        .set_toast(format!("Failed to load OpenCode session: {e}"), true),
+                }
+            }
             InternalAction::McpListLoaded(list) => {
                 self.state.anim.ops.mcp_connecting = false;
                 self.runtime_mcp = list;
@@ -793,7 +861,7 @@ impl AppRuntime {
                     .sidebar_area
                     .is_some_and(|r| rect_contains(r, col, row))
                 {
-                    let len = self.state.filtered_conversations().len();
+                    let len = self.state.sidebar_item_count();
                     if up {
                         self.state.sidebar_selected = self.state.sidebar_selected.saturating_sub(1);
                     } else if self.state.sidebar_selected + 1 < len {
@@ -923,8 +991,15 @@ impl AppRuntime {
                     .top_bar_workspace
                     .is_some_and(|r| rect_contains(r, col, row))
                 {
-                    self.state.settings_category = SettingsCategory::Workspace;
-                    self.state.screen = Screen::Settings;
+                    let path = self.state.workspace.root.to_string_lossy().to_string();
+                    match self.clipboard.copy_text(&path) {
+                        Ok(_) => self
+                            .state
+                            .set_toast(format!("Workspace path copied: {path}"), false),
+                        Err(e) => self
+                            .state
+                            .set_toast(format!("{path} — copy failed: {e}"), true),
+                    }
                     return;
                 }
                 if self
@@ -957,7 +1032,10 @@ impl AppRuntime {
                 for (idx, rect) in self.state.layout.sidebar_items.clone() {
                     if rect_contains(rect, col, row) {
                         self.state.sidebar_selected = idx;
-                        if let Some(conv) = self
+                        if self.state.sidebar_filter == crate::ui::SidebarFilter::OpenCode {
+                            self.open_opencode_session_by_index(idx);
+                            self.state.focus = MainFocus::Composer;
+                        } else if let Some(conv) = self
                             .state
                             .filtered_conversations()
                             .get(idx)
@@ -1853,7 +1931,7 @@ impl AppRuntime {
                 }
             }
             MainFocus::Sidebar => {
-                let len = self.state.filtered_conversations().len();
+                let len = self.state.sidebar_item_count();
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         self.state.sidebar_selected = self.state.sidebar_selected.saturating_sub(1);
@@ -1866,23 +1944,38 @@ impl AppRuntime {
                     KeyCode::Left => {
                         self.state.sidebar_filter = match self.state.sidebar_filter {
                             SidebarFilter::Recents => SidebarFilter::Archived,
-                            SidebarFilter::Imported => SidebarFilter::Recents,
+                            SidebarFilter::OpenCode => SidebarFilter::Recents,
+                            SidebarFilter::Imported => SidebarFilter::OpenCode,
                             SidebarFilter::Bookmarks => SidebarFilter::Imported,
                             SidebarFilter::Archived => SidebarFilter::Bookmarks,
                         };
                         self.state.sidebar_selected = 0;
+                        if self.state.sidebar_filter == SidebarFilter::OpenCode
+                            && self.state.opencode_sessions.is_empty()
+                        {
+                            self.refresh_opencode_sessions();
+                        }
                     }
                     KeyCode::Right => {
                         self.state.sidebar_filter = match self.state.sidebar_filter {
-                            SidebarFilter::Recents => SidebarFilter::Imported,
+                            SidebarFilter::Recents => SidebarFilter::OpenCode,
+                            SidebarFilter::OpenCode => SidebarFilter::Imported,
                             SidebarFilter::Imported => SidebarFilter::Bookmarks,
                             SidebarFilter::Bookmarks => SidebarFilter::Archived,
                             SidebarFilter::Archived => SidebarFilter::Recents,
                         };
                         self.state.sidebar_selected = 0;
+                        if self.state.sidebar_filter == SidebarFilter::OpenCode
+                            && self.state.opencode_sessions.is_empty()
+                        {
+                            self.refresh_opencode_sessions();
+                        }
                     }
                     KeyCode::Enter => {
-                        if let Some(conv) = self
+                        if self.state.sidebar_filter == SidebarFilter::OpenCode {
+                            self.open_opencode_session_by_index(self.state.sidebar_selected);
+                            self.state.focus = MainFocus::Composer;
+                        } else if let Some(conv) = self
                             .state
                             .filtered_conversations()
                             .get(self.state.sidebar_selected)
@@ -1890,6 +1983,45 @@ impl AppRuntime {
                         {
                             self.open_conversation(conv).await;
                             self.state.focus = MainFocus::Composer;
+                        }
+                    }
+                    KeyCode::Char('F') | KeyCode::Char('f') => {
+                        if self.state.sidebar_filter == SidebarFilter::OpenCode {
+                            self.refresh_opencode_sessions();
+                        }
+                    }
+                    KeyCode::Char('c') => {
+                        if self.state.sidebar_filter == SidebarFilter::OpenCode {
+                            self.state.focus = MainFocus::Composer;
+                            self.state.set_toast(
+                                "Type your request to continue the selected OpenCode session in a new Chaty thread.",
+                                false,
+                            );
+                        }
+                    }
+                    KeyCode::Char('i') => {
+                        if self.state.sidebar_filter == SidebarFilter::OpenCode {
+                            if let Some(s) = self
+                                .state
+                                .opencode_sessions
+                                .get(self.state.sidebar_selected)
+                            {
+                                let count = self
+                                    .state
+                                    .opencode_message_counts
+                                    .get(&s.id)
+                                    .copied()
+                                    .unwrap_or(0);
+                                self.state.set_toast(
+                                    format!(
+                                        "OpenCode · {} · id={} · project={} · updated={} · msgs={}",
+                                        s.title, s.id, s.project_id, s.updated_at, count
+                                    ),
+                                    false,
+                                );
+                            }
+                        } else {
+                            self.state.screen = Screen::Integrations;
                         }
                     }
                     KeyCode::Char('b') => {
@@ -1941,7 +2073,6 @@ impl AppRuntime {
                             });
                         }
                     }
-                    KeyCode::Char('i') => self.state.screen = Screen::Integrations,
                     KeyCode::Char('s') => self.state.screen = Screen::Settings,
                     _ => {}
                 }
@@ -3356,6 +3487,12 @@ impl AppRuntime {
             PaletteAction::Integrations => self.state.screen = Screen::Integrations,
             PaletteAction::Settings => self.state.screen = Screen::Settings,
             PaletteAction::RefreshQuota => self.refresh_quota_now().await,
+            PaletteAction::RefreshOpenCode => {
+                self.refresh_opencode_sessions();
+                self.state.sidebar_filter = crate::ui::SidebarFilter::OpenCode;
+                self.state.sidebar_selected = 0;
+                self.state.focus = crate::ui::MainFocus::Sidebar;
+            }
             PaletteAction::CompactContext => self.run_dcp_compaction(true).await,
             PaletteAction::ToggleExecutionMode => {
                 let next = self.state.config.workspace.execution_mode.next();
@@ -3567,17 +3704,34 @@ impl AppRuntime {
             }
         }
 
-        if self
-            .state
-            .active_conversation
-            .as_ref()
-            .is_some_and(|c| c.source == ConversationSource::Imported)
+        if let Some(conv) = self.state.active_conversation.clone()
+            && conv.source == ConversationSource::Imported
         {
+            if conv.provider.as_deref() == Some("opencode") {
+                // Safe continuation: summarize imported OpenCode messages into a new Chaty/Codex thread.
+                let source_title = conv.title.clone();
+                let source_id = conv.id.clone();
+                let chosen = self.state.messages.clone();
+                if chosen.is_empty() {
+                    self.state.composer.set_text(&text);
+                    self.state
+                        .set_toast("OpenCode session has no importable messages.", true);
+                    return;
+                }
+                let ctx =
+                    crate::history::build_continuation_context(&source_title, &chosen, 16_000);
+                let prompt = format!(
+                    "Continue this imported OpenCode session in Chaty. The original OpenCode session is read-only and was not resumed.\n\n{ctx}\n\nUser request:\n{text}"
+                );
+                self.continue_in_new_thread(&source_id, &source_title, prompt)
+                    .await;
+                return;
+            }
             self.state.composer.set_text(&text);
             self.state.set_toast(
-                "Imported conversations are read-only. Use Ctrl+K → Continue Imported Conversation.",
-                true,
-            );
+                    "Imported conversations are read-only. Use Ctrl+K → Continue Imported Conversation.",
+                    true,
+                );
             return;
         }
 
@@ -5054,6 +5208,50 @@ impl AppRuntime {
         if let Ok(list) = self.storage.list_conversations(None, true, false, 200, 0) {
             self.state.conversations = list;
         }
+    }
+
+    pub fn refresh_opencode_sessions(&mut self) {
+        if self.state.loading_opencode {
+            return;
+        }
+        self.state.loading_opencode = true;
+        let workspace = self.state.workspace.root.clone();
+        let tx = self.action_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let sessions = crate::opencode::discover_sessions_for_workspace(&workspace)?;
+                let counts = sessions
+                    .iter()
+                    .map(|s| (s.id.clone(), crate::opencode::count_session_messages(&s.id)))
+                    .collect::<HashMap<_, _>>();
+                Ok::<_, ChatyError>((sessions, counts))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = tx.send(InternalAction::OpenCodeSessionsLoaded(result));
+        });
+    }
+
+    pub fn open_opencode_session_by_index(&mut self, idx: usize) {
+        if self.state.loading_opencode {
+            return;
+        }
+        let Some(session) = self.state.opencode_sessions.get(idx).cloned() else {
+            return;
+        };
+        self.state.loading_opencode = true;
+        let session_id = session.id.clone();
+        let tx = self.action_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::opencode::load_session_messages(&session_id)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = tx.send(InternalAction::OpenCodeSessionOpened { session, result });
+        });
     }
 }
 

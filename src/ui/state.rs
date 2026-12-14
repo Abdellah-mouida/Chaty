@@ -8,8 +8,8 @@ use crate::config::{AmoledAccent, AppConfig};
 use crate::dcp::DcpEngine;
 use crate::domain::{
     AccountProfile, AgentActivityState, ApprovalKind, AuthFlowState, CodeBlockEntry,
-    ConnectionState, ContextUsageState, Conversation, Message, MessageRole, ModelInfo,
-    PendingApproval, RateLimitInfo, SearchHit, TodoItem, UsageLimitNotice,
+    ConnectionState, ContextUsageState, Conversation, ConversationSource, Message, MessageRole,
+    ModelInfo, PendingApproval, RateLimitInfo, SearchHit, TodoItem, UsageLimitNotice,
 };
 use crate::markdown::extract_code_blocks;
 use crate::mcp::UnifiedMcpServer;
@@ -39,6 +39,7 @@ pub enum MainFocus {
 pub enum SidebarFilter {
     Recents,
     Imported,
+    OpenCode,
     Bookmarks,
     Archived,
 }
@@ -272,6 +273,7 @@ pub enum PaletteAction {
     SelectModel,
     SelectTheme,
     RefreshQuota,
+    RefreshOpenCode,
     CompactContext,
     ToggleExecutionMode,
     CopyResponse,
@@ -319,6 +321,11 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         label: "Refresh Quota & Usage Limits",
         shortcut: "",
         action: PaletteAction::RefreshQuota,
+    },
+    PaletteCommand {
+        label: "Refresh OpenCode Sessions (Current Workspace)",
+        shortcut: "",
+        action: PaletteAction::RefreshOpenCode,
     },
     PaletteCommand {
         label: "Run DCP / Compact Context Now",
@@ -531,6 +538,9 @@ pub struct UiState {
     pub cancelling: bool,
 
     pub conversations: Vec<Conversation>,
+    pub opencode_sessions: Vec<crate::opencode::OpenCodeSession>,
+    pub opencode_message_counts: std::collections::HashMap<String, usize>,
+    pub loading_opencode: bool,
     pub active_conversation: Option<Conversation>,
     pub messages: Vec<Message>,
     pub focused_message_idx: Option<usize>,
@@ -602,6 +612,9 @@ impl UiState {
             slash_dismissed: false,
             cancelling: false,
             conversations: Vec::new(),
+            opencode_sessions: Vec::new(),
+            opencode_message_counts: std::collections::HashMap::new(),
+            loading_opencode: false,
             active_conversation: None,
             messages: Vec::new(),
             focused_message_idx: None,
@@ -687,16 +700,35 @@ impl UiState {
     }
 
     pub fn filtered_conversations(&self) -> Vec<&Conversation> {
-        use crate::domain::ConversationSource;
         self.conversations
             .iter()
             .filter(|c| match self.sidebar_filter {
-                SidebarFilter::Recents => c.source == ConversationSource::Native && !c.archived,
-                SidebarFilter::Imported => c.source == ConversationSource::Imported && !c.archived,
+                SidebarFilter::Recents => !c.archived && c.source == ConversationSource::Native,
+                SidebarFilter::Imported => {
+                    c.source == ConversationSource::Imported
+                        && !c.archived
+                        && c.provider.as_deref() != Some("opencode")
+                }
+                SidebarFilter::OpenCode => false,
                 SidebarFilter::Bookmarks => c.bookmarked && !c.archived,
                 SidebarFilter::Archived => c.archived,
             })
             .collect()
+    }
+
+    pub fn filtered_opencode_sessions(&self) -> Vec<&crate::opencode::OpenCodeSession> {
+        if self.sidebar_filter != SidebarFilter::OpenCode {
+            return Vec::new();
+        }
+        self.opencode_sessions.iter().collect()
+    }
+
+    pub fn sidebar_item_count(&self) -> usize {
+        if self.sidebar_filter == SidebarFilter::OpenCode {
+            self.opencode_sessions.len()
+        } else {
+            self.filtered_conversations().len()
+        }
     }
 
     pub fn filtered_palette(&self, query: &str) -> Vec<&'static PaletteCommand> {
